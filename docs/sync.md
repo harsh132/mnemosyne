@@ -178,6 +178,8 @@ Options:
   --prompt-key           Prompt for encryption key interactively
   --api-key TEXT         API key for remote authentication
   --interval SECONDS     Continuous sync interval (0 = one-shot)  [default: 0]
+  --push-on-write        With --interval: push within about 1 s after another
+                         process (for example the MCP server) writes to the DB
   --help                 Show this message and exit
 
 Security Notice:

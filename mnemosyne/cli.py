@@ -1022,6 +1022,11 @@ def cmd_sync(args):
     auth_group.add_argument("--api-key-file", help="Private file containing the API key")
     parser.add_argument("--interval", type=float, default=0, help="Sync interval in seconds (repeat mode)")
     parser.add_argument(
+        "--push-on-write",
+        action="store_true",
+        help="With --interval: push as soon as another process writes to the DB, not only each interval",
+    )
+    parser.add_argument(
         "--initialize-surface",
         action="store_true",
         help="Explicitly mark/claim this dedicated DB as a shared surface on first run",
@@ -1051,6 +1056,9 @@ def cmd_sync(args):
         initialize_surface=parsed.initialize_surface,
     )
 
+    push_on_write = parsed.push_on_write and parsed.mode != "pull"
+    if parsed.push_on_write and parsed.interval <= 0:
+        raise SystemExit("--push-on-write requires --interval")
     if parsed.interval > 0:
         # Repeating sync
         import time
@@ -1066,7 +1074,16 @@ def cmd_sync(args):
                     api_key=api_key,
                 )
                 _print_sync_result(result)
-                time.sleep(parsed.interval)
+                if not push_on_write:
+                    time.sleep(parsed.interval)
+                    continue
+                deadline = time.monotonic() + parsed.interval
+                while _wait_for_db_write(engine.conn, deadline - time.monotonic()):
+                    time.sleep(_PUSH_ON_WRITE_DEBOUNCE)  # let a burst of writes finish
+                    print("\n--- Local write: push ---")
+                    _print_sync_result(
+                        engine.sync_with(remote_url=parsed.remote, mode="push", api_key=api_key)
+                    )
         except KeyboardInterrupt:
             print("\nSync stopped.")
     else:
@@ -1076,6 +1093,27 @@ def cmd_sync(args):
             api_key=api_key,
         )
         _print_sync_result(result)
+
+
+_PUSH_ON_WRITE_POLL = 0.5
+_PUSH_ON_WRITE_DEBOUNCE = 0.5
+
+
+def _wait_for_db_write(conn, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for another connection to commit to the DB.
+
+    Uses SQLite's ``PRAGMA data_version``, which changes only when a different
+    connection commits, so this process's own sync writes do not trigger it.
+    """
+    import time
+
+    deadline = time.monotonic() + timeout
+    start = conn.execute("PRAGMA data_version").fetchone()[0]
+    while time.monotonic() < deadline:
+        time.sleep(min(_PUSH_ON_WRITE_POLL, max(0.0, deadline - time.monotonic())))
+        if conn.execute("PRAGMA data_version").fetchone()[0] != start:
+            return True
+    return False
 
 
 def _print_sync_result(result: dict) -> None:
