@@ -488,6 +488,44 @@ def _shared_tags_argument(raw: Any) -> List[str]:
     return [t.strip() if isinstance(t, str) else t for t in raw]
 
 
+def _current_device() -> str:
+    """This machine's device name: MNEMOSYNE_DEVICE, else the host name (lowercase)."""
+    import socket
+    return (os.environ.get("MNEMOSYNE_DEVICE") or socket.gethostname()).strip().lower()
+
+
+def _current_project() -> str | None:
+    """MNEMOSYNE_PROJECT, else the name of the git repository around the working directory."""
+    name = os.environ.get("MNEMOSYNE_PROJECT")
+    if name is None:
+        here = Path.cwd().resolve()
+        root = next((d for d in (here, *here.parents) if (d / ".git").exists()), None)
+        name = root.name if root else ""
+    return name.strip().lower() or None
+
+
+def _current_context() -> List[str]:
+    """Tags for where this agent runs, e.g. ["device:chimera", "project:esp32-p4"]."""
+    project = _current_project()
+    return [f"device:{_current_device()}"] + ([f"project:{project}"] if project else [])
+
+
+def _expand_context_tags(tags: List[Any]) -> List[Any]:
+    """Bare "device" / "project" mean this device / this project."""
+    out = []
+    for tag in tags:
+        if tag == "device":
+            tag = f"device:{_current_device()}"
+        elif tag == "project":
+            project = _current_project()
+            if not project:
+                raise ValueError("'project' given, but the working directory is not in a git repository "
+                                 "(set MNEMOSYNE_PROJECT or pass project:<name>)")
+            tag = f"project:{project}"
+        out.append(tag)
+    return out
+
+
 def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Handle mnemosyne_shared_remember tool call."""
     content = (arguments.get("content") or "").strip()
@@ -504,7 +542,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "metadata must be an object"}
     try:
         tags = [
-            t for t in _normalize_tags(_shared_tags_argument(arguments.get("tags")), "global")
+            t for t in _normalize_tags(_expand_context_tags(_shared_tags_argument(arguments.get("tags"))), "global")
             if t != "scope:global"
         ]
     except (TypeError, ValueError) as exc:
@@ -552,6 +590,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
         "shared_db": str(_shared_db_path()),
         "kind": kind,
         "tags": tags,
+        "current_context": _current_context(),
     }
 
 
@@ -565,16 +604,21 @@ def _handle_shared_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if tag_mode not in _TAG_MODES:
         return {"error": f"tag_mode must be one of: {', '.join(_TAG_MODES)}"}
     try:
-        tags = _normalize_tags(_shared_tags_argument(arguments.get("tags")))
+        tags = _normalize_tags(_expand_context_tags(_shared_tags_argument(arguments.get("tags"))))
     except (TypeError, ValueError) as exc:
         return {"error": f"invalid tags: {exc}"}
+    context = _current_context()
+    if not tags and arguments.get("all_contexts") is not True:
+        # Default: memories for this device and project, plus untagged (global) ones.
+        tags, tag_mode = context, "context"
     surface_beam = _create_surface_instance()
     results = []
     for r in surface_beam.recall(query, top_k=top_k, tags=tags or None, tag_mode=tag_mode):
         r = dict(r)
         r["shared_surface"] = True
         results.append(r)
-    return {"query": query, "count": len(results), "shared_db": str(_shared_db_path()), "results": results}
+    return {"query": query, "count": len(results), "shared_db": str(_shared_db_path()),
+            "current_context": context, "results": results}
 
 
 def _handle_shared_forget(arguments: Dict[str, Any]) -> Dict[str, Any]:

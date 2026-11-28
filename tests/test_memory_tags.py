@@ -294,6 +294,8 @@ def shared(tmp_path, monkeypatch):
     from mnemosyne import mcp_tools
 
     monkeypatch.setenv("MNEMOSYNE_SHARED_DB_PATH", str(tmp_path / "shared" / "mnemosyne.db"))
+    monkeypatch.setenv("MNEMOSYNE_DEVICE", "Chimera")
+    monkeypatch.setenv("MNEMOSYNE_PROJECT", "")
     return mcp_tools
 
 
@@ -347,13 +349,39 @@ def test_shared_recall_tag_modes(shared):
         out = shared._handle_shared_recall({"query": "tagsrfc shared flash", "limit": 10, **extra})
         return {r["id"] for r in out["results"] if r["id"].startswith("sf_")}
 
-    everything = recall()
+    everything = recall(all_contexts=True)
     assert {poseidon, chimera} <= everything and len(everything) == 3
+    assert recall() == everything - {poseidon}  # default: this device (chimera) + global
     assert recall(tags="device:poseidon") == {poseidon}
     assert recall(tags=["device:poseidon", "device:chimera"], tag_mode="any") == {poseidon, chimera}
     assert recall(tags="device:poseidon", tag_mode="context") == everything - {chimera}
     assert "error" in shared._handle_shared_recall({"query": "x", "tag_mode": "most"})
     assert "error" in shared._handle_shared_recall({"query": "x", "tags": ["bad ns:x"]})
+
+
+def test_shared_current_context(shared, tmp_path, monkeypatch):
+    repo = tmp_path / "ESP32-P4"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "src").mkdir()
+    monkeypatch.chdir(repo / "src")
+    monkeypatch.delenv("MNEMOSYNE_PROJECT")
+    assert shared._current_context() == ["device:chimera", "project:esp32-p4"]
+
+    both = shared._handle_shared_remember({"content": "ctx flash both", "tags": "device,project"})
+    assert both["tags"] == ["device:chimera", "project:esp32-p4"]
+    assert both["current_context"] == ["device:chimera", "project:esp32-p4"]
+    other = shared._handle_shared_remember({"content": "ctx flash other", "tags": "project:other"})["memory_id"]
+    plain = shared._handle_shared_remember({"content": "ctx flash plain"})["memory_id"]
+
+    out = shared._handle_shared_recall({"query": "ctx flash", "limit": 10})
+    assert out["current_context"] == ["device:chimera", "project:esp32-p4"]
+    assert {r["id"] for r in out["results"]} == {both["memory_id"], plain}
+    out = shared._handle_shared_recall({"query": "ctx flash", "limit": 10, "all_contexts": True})
+    assert other in {r["id"] for r in out["results"]}
+
+    monkeypatch.chdir(tmp_path)  # not in a git repository
+    assert shared._current_context() == ["device:chimera"]
+    assert "error" in shared._handle_shared_remember({"content": "ctx x", "tags": "project"})
 
 
 # --- sync -----------------------------------------------------------------------

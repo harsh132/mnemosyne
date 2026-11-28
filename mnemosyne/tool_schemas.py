@@ -98,7 +98,12 @@ SHARED_REMEMBER_SCHEMA = {
     "description": (
         "Store compact cross-agent surface memory in a dedicated shared Mnemosyne DB. "
         "Use only for stable user/system/workflow metadata or general preferences. "
-        "Normal mnemosyne_remember writes stay private."
+        "Normal mnemosyne_remember writes stay private. "
+        "Scope each memory with tags: no tags = true on every device and in every project "
+        "(e.g. a personal preference); tag \"device\" = true only on this computer (OS, paths, "
+        "installed tools); tag \"project\" = true only in this repository (build commands, "
+        "conventions); \"device,project\" = only this project on this computer. "
+        "The response shows current_context (this device and project)."
     ),
     "parameters": {
         "type": "object",
@@ -114,6 +119,7 @@ SHARED_REMEMBER_SCHEMA = {
                 "description": (
                     "Optional namespace:value tags saying where this memory applies, as a list "
                     "or a comma-separated string, e.g. \"device:poseidon,project:esp32-p4\". "
+                    "Bare \"device\" and \"project\" mean the current device and project. "
                     "Omit, or pass \"global\" alone, for a memory that applies everywhere. "
                     "The same content with different tags is a separate memory."
                 ),
@@ -125,7 +131,11 @@ SHARED_REMEMBER_SCHEMA = {
 
 SHARED_RECALL_SCHEMA = {
     "name": "mnemosyne_shared_recall",
-    "description": "Search only the shared Mnemosyne surface DB.",
+    "description": (
+        "Search only the shared Mnemosyne surface DB. Without tags, it returns memories for the "
+        "current device and project plus global (untagged) ones; memories for other devices or "
+        "projects are left out. Pass all_contexts=true to search everything."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -135,9 +145,15 @@ SHARED_RECALL_SCHEMA = {
                 "type": ["array", "string"],
                 "items": {"type": "string"},
                 "description": (
-                    "Optional tag filter, as a list or a comma-separated string. "
-                    "Omit for no filter."
+                    "Optional tag filter, as a list or a comma-separated string. Bare "
+                    "\"device\" and \"project\" mean the current ones. Omit to use the "
+                    "current context (see all_contexts)."
                 ),
+            },
+            "all_contexts": {
+                "type": "boolean",
+                "default": False,
+                "description": "With no tags: true = search memories of every device and project.",
             },
             "tag_mode": {
                 "type": "string",
