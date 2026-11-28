@@ -433,8 +433,8 @@ def create_app(banks: List[str], default_bank: str, db_path: Optional[str] = Non
     return app
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Mnemosyne Memory Browser")
+def main(argv: Optional[List[str]] = None):
+    parser = argparse.ArgumentParser(prog="mnemosyne browser", description="Mnemosyne Memory Browser")
     parser.add_argument("--port", type=int, default=8081, help="Port to listen on")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument("--bank", default="default", help="Default memory bank")
@@ -442,7 +442,7 @@ def main():
     parser.add_argument("--db-path", help="Serve this DB file instead of the banks (e.g. ~/.mnemosyne/shared.db)")
     parser.add_argument("--verbose", "-v", action="store_true")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",

@@ -139,6 +139,17 @@ Both `--remote` and `--db-path` are **required** on `sync`. The subcommands are 
 
 Point `--db-path` at a dedicated shared-surface database, never a private one. See [Mnemosyne Sync](sync/index.md).
 
+## Background services
+
+| Command | Usage |
+|---|---|
+| `browser` | `browser [--db-path <path>] [--port 8081] [--host 127.0.0.1]`. Starts the web dashboard (same as `mnemosyne-browser`; needs the `browser` extra) |
+| `sync ... --persistent`, `browser ... --persistent` | Stores the arguments, starts the command in the background now, and starts it again at every login |
+| `sync off`, `browser off` | Stops the background command and removes the autostart. Data is not changed |
+| `services` | Lists the persistent commands, whether each one runs, and its log file |
+
+The OS starts `python -m mnemosyne.cli service-run <name>`, which runs the stored command and starts it again if it exits. Output goes to `~/.mnemosyne/logs/<name>.log`; the stored arguments are in `~/.mnemosyne/services/<name>.json` and run in the directory where `--persistent` was given, so use absolute paths. Registration: a scheduled task `Mnemosyne <name>` with an at-logon trigger on Windows, a systemd user unit `mnemosyne-<name>.service` on Linux (it starts at boot only with `loginctl enable-linger`), and a launchd agent `com.mnemosyne.<name>` on macOS (not tested). One persistent command per name; `--persistent` again replaces it.
+
 ## Maintenance
 
 | Command | Usage |

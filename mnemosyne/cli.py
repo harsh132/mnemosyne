@@ -995,6 +995,9 @@ def cmd_sync_init(args):
 
 def cmd_sync(args):
     """Sync memories with a remote Mnemosyne instance."""
+    from mnemosyne import services
+    if services.handle_switch("sync", args):
+        return
     import argparse
     parser = argparse.ArgumentParser(prog="mnemosyne sync")
     parser.add_argument("--remote", required=True, help="Remote sync server URL (e.g. http://192.168.1.50:8765)")
@@ -2484,6 +2487,29 @@ def cmd_migrate(args):
         print("  index added: idx_conflicts_pair_norm")
 
 
+def cmd_browser(args):
+    """Start the web dashboard (mnemosyne-browser); --persistent / off like sync."""
+    from mnemosyne import services
+    if services.handle_switch("browser", args):
+        return
+    from mnemosyne.integrations import memory_browser
+    memory_browser.main(args)
+
+
+def cmd_services(args):
+    """List persistent services."""
+    from mnemosyne import services
+    services.list_services()
+
+
+def cmd_service_run(args):
+    """Internal: the OS starts this for a persistent service."""
+    from mnemosyne import services
+    if len(args) != 1:
+        raise SystemExit("usage: mnemosyne service-run <name>")
+    services.run(args[0], COMMANDS)
+
+
 COMMANDS = {
     "store": cmd_store,
     "remember": cmd_store,
@@ -2517,6 +2543,9 @@ COMMANDS = {
     "sync-status": cmd_sync_status,
     "sync-repoint": cmd_sync_repoint,
     "sync-generate-key": cmd_sync_generate_key,
+    "browser": cmd_browser,
+    "services": cmd_services,
+    "service-run": cmd_service_run,
     "migrate": cmd_migrate,
     "hygiene": cmd_hygiene,
     "profile": cmd_profile,
@@ -2581,6 +2610,11 @@ def run_cli():
         print("  sync-repoint --db-path <path> --remote <url> [--yes]")
         print("                                      Move the DB's push pin to a new relay")
         print("  sync-generate-key                    Generate encryption key")
+        print("  browser [--db-path <path>] [--port 8081] [--host 127.0.0.1]")
+        print("                                      Start the web dashboard")
+        print("  sync|browser <args> --persistent     Run in the background and start at every login")
+        print("  sync off | browser off               Stop it and remove the autostart")
+        print("  services                             List persistent services and their logs")
         print("  migrate [--bank <name>]                Add 3.11.1 schema tables to an existing bank")
         print("  hygiene audit|clean                  Noise audit and safe cleanup")
         print("  profile list|apply|show|create       Config templates (gamified)")
