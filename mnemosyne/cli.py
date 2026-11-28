@@ -1027,6 +1027,13 @@ def cmd_sync(args):
         help="With --interval: push as soon as another process writes to the DB, not only each interval",
     )
     parser.add_argument(
+        "--transport",
+        choices=["auto", "http", "ws"],
+        default="auto",
+        help="auto (default): WebSocket when the relay lists it, else HTTP; "
+        "http: HTTP only; ws: WebSocket only (needs the 'websockets' package)",
+    )
+    parser.add_argument(
         "--initialize-surface",
         action="store_true",
         help="Explicitly mark/claim this dedicated DB as a shared surface on first run",
@@ -1059,7 +1066,16 @@ def cmd_sync(args):
     push_on_write = parsed.push_on_write and parsed.mode != "pull"
     if parsed.push_on_write and parsed.interval <= 0:
         raise SystemExit("--push-on-write requires --interval")
-    if parsed.interval > 0:
+    if _use_websocket_transport(parsed.transport, engine, parsed.remote, api_key):
+        _sync_over_websocket(
+            engine,
+            parsed.remote,
+            parsed.mode,
+            api_key,
+            parsed.interval,
+            http_fallback=parsed.transport == "auto",
+        )
+    elif parsed.interval > 0:
         # Repeating sync
         import time
         cycle = 0
@@ -1114,6 +1130,158 @@ def _wait_for_db_write(conn, timeout: float) -> bool:
         if conn.execute("PRAGMA data_version").fetchone()[0] != start:
             return True
     return False
+
+
+_WS_MAX_BACKOFF = 60.0
+
+
+def _use_websocket_transport(transport: str, engine, remote: str, api_key) -> bool:
+    """Resolve ``--transport``: True to sync over WebSocket, False for HTTP."""
+    if transport == "http":
+        return False
+    try:
+        import websockets.sync.client  # noqa: F401
+    except ImportError:
+        if transport == "ws":
+            raise SystemExit(
+                "--transport ws needs the 'websockets' package: "
+                "pip install 'mnemosyne-memory[sync]'"
+            )
+        return False
+    if transport == "ws":
+        return True
+    status = engine.get_status(remote_url=remote, api_key=api_key).get("remote_status")
+    transports = status.get("transports") if isinstance(status, dict) else None
+    return isinstance(transports, list) and "ws" in transports
+
+
+def _apply_ws_delivery(engine, remote: str, transport, delivery: dict, api_key=None) -> dict:
+    """Apply a relay ``events`` delivery, or pull over the socket when it does not
+    continue the stored cursor (or has more events)."""
+    result = engine.apply_delivery(remote, delivery)
+    if result["needs_pull"]:
+        return engine.sync_with(
+            remote_url=remote, mode="pull", api_key=api_key, request=transport.request
+        )
+    return result
+
+
+def _sync_over_websocket(
+    engine, remote: str, mode: str, api_key, interval: float, http_fallback: bool, stop=None
+) -> None:
+    """Sync over one WebSocket (docs/sync-websocket.md).
+
+    Without ``interval``: one sync. With it: apply relay deliveries at once, push
+    within about 1 s of a local write, run a full sync every ``interval`` seconds,
+    and reconnect with backoff. While the socket is down, ``http_fallback`` syncs
+    over HTTP. ``stop`` (a ``threading.Event``) ends the loop; Ctrl+C also does.
+    """
+    import time
+
+    from mnemosyne.core.sync import WebSocketSyncTransport
+
+    def connect():
+        transport = WebSocketSyncTransport(remote, api_key)
+        try:
+            transport.hello(engine.device_id, engine.pull_cursor(remote))
+        except Exception:
+            transport.close()
+            raise
+        return transport
+
+    def sync(transport, sync_mode):
+        request = transport.request if transport is not None else None
+        _print_sync_result(
+            engine.sync_with(remote_url=remote, mode=sync_mode, api_key=api_key, request=request)
+        )
+
+    if interval <= 0:
+        try:
+            transport = connect()
+        except Exception as exc:
+            if not http_fallback:
+                raise SystemExit(f"WebSocket sync failed: {exc}")
+            print(f"WebSocket unavailable ({exc}); using HTTP")
+            sync(None, mode)
+            return
+        try:
+            sync(transport, mode)
+        finally:
+            transport.close()
+        return
+
+    def data_version():
+        return engine.conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def stopped():
+        return stop is not None and stop.is_set()
+
+    transport = None
+    backoff = 1.0
+    retry_at = 0.0
+    cycle = 0
+    print(f"Starting WebSocket sync to {remote} (full sync every {interval}s)")
+    try:
+        while not stopped():
+            if transport is None and time.monotonic() >= retry_at:
+                try:
+                    transport = connect()
+                    backoff = 1.0
+                    print("WebSocket connected")
+                except Exception as exc:
+                    print(f"WebSocket connect failed: {exc}; retry in {backoff:.0f}s")
+                    retry_at = time.monotonic() + backoff
+                    backoff = min(backoff * 2, _WS_MAX_BACKOFF)
+            cycle += 1
+            print(f"\n--- Sync cycle {cycle} ---")
+            if transport is not None:
+                sync(transport, mode)
+            if transport is not None and transport.broken:
+                print("WebSocket lost during sync")
+                transport.close()
+                transport = None
+                retry_at = time.monotonic() + backoff
+                backoff = min(backoff * 2, _WS_MAX_BACKOFF)
+            if transport is None and http_fallback:
+                sync(None, mode)
+
+            deadline = time.monotonic() + interval
+            version = data_version()
+            while time.monotonic() < deadline and not stopped():
+                if transport is not None and transport.broken:
+                    print("WebSocket lost; reconnecting")
+                    transport.close()
+                    transport = None
+                    retry_at = time.monotonic() + backoff
+                    backoff = min(backoff * 2, _WS_MAX_BACKOFF)
+                if transport is None:
+                    if time.monotonic() >= retry_at:
+                        break  # reconnect, then run a full sync
+                    time.sleep(
+                        max(0.0, min(_PUSH_ON_WRITE_POLL, retry_at - time.monotonic()))
+                    )
+                else:
+                    try:
+                        delivery = transport.next_delivery(_PUSH_ON_WRITE_POLL)
+                    except Exception as exc:
+                        print(f"WebSocket error: {exc}")
+                        continue
+                    if delivery is not None and mode != "push":
+                        print("\n--- Relay delivery ---")
+                        _print_sync_result(
+                            _apply_ws_delivery(engine, remote, transport, delivery, api_key)
+                        )
+                if mode != "pull" and data_version() != version:
+                    time.sleep(_PUSH_ON_WRITE_DEBOUNCE)  # let a burst of writes finish
+                    version = data_version()
+                    if transport is not None or http_fallback:
+                        print("\n--- Local write: push ---")
+                        sync(transport, "push")
+    except KeyboardInterrupt:
+        print("\nSync stopped.")
+    finally:
+        if transport is not None:
+            transport.close()
 
 
 def _print_sync_result(result: dict) -> None:

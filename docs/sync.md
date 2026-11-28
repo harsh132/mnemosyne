@@ -180,6 +180,15 @@ Options:
   --interval SECONDS     Continuous sync interval (0 = one-shot)  [default: 0]
   --push-on-write        With --interval: push within about 1 s after another
                          process (for example the MCP server) writes to the DB
+  --transport TEXT       auto, http or ws  [default: auto]. auto uses a WebSocket
+                         when the relay's /sync/status lists "ws", else HTTP.
+                         Over ws with --interval, relay events arrive at once,
+                         local writes push within about 1 s (as with
+                         --push-on-write), and a full sync runs each interval.
+                         If the socket drops, auto syncs over HTTP until it
+                         reconnects (backoff up to 60 s); ws waits. Needs the
+                         'websockets' package (the [sync] extra).
+                         Protocol: docs/sync-websocket.md
   --help                 Show this message and exit
 
 Security Notice:

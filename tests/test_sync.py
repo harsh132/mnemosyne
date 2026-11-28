@@ -313,7 +313,7 @@ def test_sync_server_accepts_valid_hs256_jwt():
     status, body = _request_sync_status_with_jwt(token)
 
     assert status == 200
-    assert json.loads(body) == {"ok": True}
+    assert json.loads(body)["ok"] is True  # plus "transports" when websockets is installed
 
 
 def test_sync_server_rejects_expired_jwt():

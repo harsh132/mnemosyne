@@ -7,6 +7,9 @@ Provides endpoints for peer-to-peer memory synchronization:
 - POST /sync/pull   — pull events from the server's event log
 - POST /sync/push   — push events to the server
 - GET  /sync/status — server sync statistics
+- GET  /sync/ws     — the same requests over one WebSocket, with event
+                      deliveries (needs the optional ``websockets`` package;
+                      see docs/sync-websocket.md)
 """
 
 import base64
@@ -15,11 +18,12 @@ import hmac
 import importlib
 import json
 import logging
+import socket
 import sys
 import threading
 from datetime import datetime, timezone
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from typing import Optional, Any
+from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Optional, Any, Tuple
 
 # Full-suite tests and embedded hosts can leave sys.modules["logging"] in a
 # partially shadowed state. Recover the stdlib module instead of failing at
@@ -29,6 +33,85 @@ if not hasattr(logging, "getLogger"):
     logging = importlib.import_module("logging")
 
 logger = logging.getLogger(__name__)
+
+
+def _websockets_available() -> bool:
+    try:
+        import websockets.server  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+class _WebSocketClient:
+    """One accepted /sync/ws connection. Use only while holding the hub lock."""
+
+    def __init__(self, sock: Any, protocol: Any, token: str) -> None:
+        self.sock = sock
+        self.protocol = protocol
+        self.token = token
+        self.hello = False
+        self.device_id: Optional[str] = None
+        self.cursor: Optional[str] = None
+
+    def flush(self) -> None:
+        for data in self.protocol.data_to_send():
+            if data:
+                self.sock.sendall(data)
+            else:
+                try:
+                    self.sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+    def send(self, message: dict) -> None:
+        self.protocol.send_text(json.dumps(message, default=str).encode("utf-8"))
+        self.flush()
+
+    def close(self) -> None:
+        try:
+            self.protocol.send_close(1001, "relay closing")
+            self.flush()
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+
+
+class _WebSocketHub:
+    """Shared state of one relay: the engine lock and the open WebSocket clients."""
+
+    def __init__(self) -> None:
+        # ponytail: one lock for the engine, all sockets and all sends. A client
+        # that stops reading can stall the relay; add per-client send queues if
+        # relays get many slow clients.
+        self.lock = threading.RLock()
+        self.clients: set = set()
+
+    def broadcast(self, engine: Any, exclude: Optional[_WebSocketClient] = None) -> None:
+        """Send each other client the events it has not seen (caller holds the lock)."""
+        for client in list(self.clients):
+            if client is exclude or not client.hello:
+                continue
+            try:
+                page = engine.pull_changes(
+                    since_cursor=client.cursor, limit=1000, device_id=client.device_id
+                )
+                if not page["events"]:
+                    continue
+                client.send(
+                    {"v": 1, "op": "events", "since": client.cursor, "body": page}
+                )
+                client.cursor = page["next_cursor"]
+            except Exception as exc:
+                logger.warning("WebSocket delivery failed: %s", exc)
+                self.clients.discard(client)
+                client.close()
+
+    def close_all(self) -> None:
+        with self.lock:
+            for client in list(self.clients):
+                client.close()
+            self.clients.clear()
 
 
 class SyncHTTPHandler(BaseHTTPRequestHandler):
@@ -43,6 +126,7 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
     api_key: Optional[str] = None
     jwt_secret: Optional[str] = None
     max_body_bytes: int = 10 * 1024 * 1024
+    ws_hub: _WebSocketHub = _WebSocketHub()
 
     # Silence default HTTP server logs (we use our own logger)
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -237,6 +321,8 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "ok"})
         elif endpoint == "/sync/status":
             self._handle_status()
+        elif endpoint == "/sync/ws":
+            self._handle_websocket()
         else:
             self._send_error(404, f"Not found: {self.path}")
 
@@ -267,26 +353,30 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
             body = {}
         if not self._check_body_mac():
             return
+        self._send_json(*self._do_pull(body))
 
+    # The _do_* methods are shared by HTTP and WebSocket requests.
+    # They return (HTTP status, response body).
+    def _do_pull(self, body: Any) -> Tuple[int, dict]:
+        if not isinstance(body, dict):
+            return 400, {"error": "request body must be an object"}
         since = body.get("since") or body.get("since_token")
         try:
             limit = int(body.get("limit", 1000))
         except (TypeError, ValueError):
-            self._send_error(400, "'limit' must be an integer")
-            return
+            return 400, {"error": "'limit' must be an integer"}
         if not 1 <= limit <= 10000:
-            self._send_error(400, "'limit' must be between 1 and 10000")
-            return
+            return 400, {"error": "'limit' must be between 1 and 10000"}
         device_id = body.get("device_id")
 
         try:
-            result = self.sync_engine.pull_changes(
-                since_cursor=since, limit=limit, device_id=device_id
-            )
-            self._send_json(200, result)
+            with self.ws_hub.lock:
+                return 200, self.sync_engine.pull_changes(
+                    since_cursor=since, limit=limit, device_id=device_id
+                )
         except Exception as e:
             logger.exception("Error in pull_changes")
-            self._send_error(500, f"Pull failed: {e}")
+            return 500, {"error": f"Pull failed: {e}"}
 
     def _handle_push(self) -> None:
         """Handle POST /sync/push — accept and apply events."""
@@ -305,27 +395,45 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
             return
         if not self._check_body_mac():
             return
+        self._send_json(*self._do_push(body))
 
+    def _do_push(
+        self, body: Any, sender: Optional[_WebSocketClient] = None
+    ) -> Tuple[int, dict]:
+        if not isinstance(body, dict):
+            return 400, {"error": "request body must be an object"}
         events = body.get("events", [])
         if not isinstance(events, list):
-            self._send_error(400, "'events' must be a list")
-            return
+            return 400, {"error": "'events' must be a list"}
 
         authenticated_events = []
         for event in events:
             if not isinstance(event, dict):
-                self._send_error(400, "each event must be an object")
-                return
+                return 400, {"error": "each event must be an object"}
             authenticated = dict(event)
             authenticated["_transport_authenticated"] = True
             authenticated_events.append(authenticated)
 
         try:
-            result = self.sync_engine.push_changes(authenticated_events)
-            self._send_json(200, result)
+            with self.ws_hub.lock:
+                result = self.sync_engine.push_changes(authenticated_events)
+                if result.get("accepted"):
+                    self.ws_hub.broadcast(self.sync_engine, exclude=sender)
+                return 200, result
         except Exception as e:
             logger.exception("Error in push_changes")
-            self._send_error(500, f"Push failed: {e}")
+            return 500, {"error": f"Push failed: {e}"}
+
+    def _do_status(self) -> Tuple[int, dict]:
+        try:
+            with self.ws_hub.lock:
+                status = self.sync_engine.get_status()
+        except Exception as e:
+            logger.exception("Error in get_status")
+            return 500, {"error": f"Status failed: {e}"}
+        if _websockets_available():
+            status["transports"] = ["http", "ws"]
+        return 200, status
 
     def _handle_status(self) -> None:
         """Handle GET /sync/status — return server sync stats."""
@@ -335,13 +443,122 @@ class SyncHTTPHandler(BaseHTTPRequestHandler):
         if self.sync_engine is None:
             self._send_error(500, "Sync engine not initialized")
             return
+        self._send_json(*self._do_status())
 
+    def _handle_websocket(self) -> None:
+        """Handle GET /sync/ws: upgrade, then serve requests until the socket closes.
+
+        The websockets sans-I/O ServerProtocol runs over this handler's socket in
+        this handler thread (ThreadingHTTPServer gives each connection a thread).
+        """
+        # WebSocket clients accept only HTTP/1.1 status lines, also for a 401.
+        self.protocol_version = "HTTP/1.1"
+        self.close_connection = True
+        if not self._check_auth():
+            return
+        if self.sync_engine is None:
+            self._send_error(500, "Sync engine not initialized")
+            return
         try:
-            status = self.sync_engine.get_status()
-            self._send_json(200, status)
-        except Exception as e:
-            logger.exception("Error in get_status")
-            self._send_error(500, f"Status failed: {e}")
+            from websockets.datastructures import Headers
+            from websockets.frames import Opcode
+            from websockets.http11 import Request
+            from websockets.protocol import State
+            from websockets.server import ServerProtocol
+        except ImportError:
+            self._send_error(501, "WebSocket transport needs the 'websockets' package")
+            return
+
+        # http.server already parsed the request, so one protocol object only
+        # builds the handshake response and a second one, already OPEN, parses
+        # frames. No extensions are offered, so frames are never compressed.
+        request =Request(self.path, Headers(self.headers.items()))
+        response = ServerProtocol().accept(request)
+        self.connection.sendall(response.serialize())
+        if response.status_code != 101:
+            return
+        # ponytail: auth (and a JWT's exp) is checked only on the upgrade; a
+        # long connection outlives a token's exp. Re-check per message if needed.
+        protocol = ServerProtocol(max_size=self.max_body_bytes, state=State.OPEN)
+        auth = self.headers.get("Authorization", "")
+        client = _WebSocketClient(self.connection, protocol, auth[7:])
+        hub = self.ws_hub
+        with hub.lock:
+            hub.clients.add(client)
+
+        fragments: list = []
+        try:
+            while True:
+                data = self.connection.recv(65536)
+                with hub.lock:
+                    if data:
+                        protocol.receive_data(data)
+                    else:
+                        protocol.receive_eof()
+                    frames = protocol.events_received()
+                    client.flush()  # pong and close replies
+                    for frame in frames:
+                        if frame.opcode not in (Opcode.TEXT, Opcode.CONT):
+                            continue
+                        fragments.append(frame.data)
+                        if frame.fin:
+                            text = b"".join(fragments)
+                            fragments = []
+                            client.send(self._ws_dispatch(client, text))
+                if not data or protocol.close_expected():
+                    break
+        except OSError:
+            pass
+        finally:
+            with hub.lock:
+                hub.clients.discard(client)
+
+    def _ws_dispatch(self, client: _WebSocketClient, text: bytes) -> dict:
+        """Answer one WebSocket request (caller holds the hub lock)."""
+        request_id = None
+        try:
+            message = json.loads(text.decode("utf-8"))
+            request_id = message.get("id")
+            op, body_text = message.get("op"), message.get("body")
+            if not isinstance(request_id, int) or not isinstance(body_text, str):
+                raise ValueError("'id' must be an integer and 'body' a JSON string")
+            if self.api_key is not None or self.jwt_secret is not None:
+                expected = hmac.new(
+                    client.token.encode("utf-8"), body_text.encode("utf-8"), hashlib.sha256
+                ).hexdigest()
+                supplied = message.get("mac")
+                if not isinstance(supplied, str) or not hmac.compare_digest(
+                    supplied, expected
+                ):
+                    return {"v": 1, "id": request_id, "ok": False, "status": 401,
+                            "error": "Invalid or missing request body MAC"}
+            body = json.loads(body_text)
+        except Exception as exc:
+            return {"v": 1, "id": request_id, "ok": False, "status": 400,
+                    "error": f"Invalid message: {exc}"}
+
+        if op == "hello":
+            if not isinstance(body, dict):
+                status, result = 400, {"error": "request body must be an object"}
+            else:
+                client.hello = True
+                client.device_id = body.get("device_id")
+                client.cursor = body.get("cursor")
+                status, result = 200, {"protocol": 1}
+        elif op == "pull":
+            status, result = self._do_pull(body)
+            if status == 200:
+                client.cursor = result.get("next_cursor")
+        elif op == "push":
+            status, result = self._do_push(body, sender=client)
+        elif op == "status":
+            status, result = self._do_status()
+        else:
+            status, result = 400, {"error": f"unknown op: {op!r}"}
+        if status != 200:
+            return {"v": 1, "id": request_id, "ok": False, "status": status,
+                    "error": result.get("error")}
+        return {"v": 1, "id": request_id, "ok": True, "body": result}
 
 
 def run_sync_server(
@@ -422,6 +639,7 @@ def run_sync_server(
         initialize_surface=initialize_surface,
         claim_surface_rows=False,
     )
+    hub = _WebSocketHub()
     handler_class = type(
         "BoundSyncHTTPHandler",
         (SyncHTTPHandler,),
@@ -430,9 +648,13 @@ def run_sync_server(
             "api_key": api_key,
             "jwt_secret": jwt_secret,
             "max_body_bytes": int(max_body_bytes),
+            "ws_hub": hub,
         },
     )
-    server = HTTPServer((host, port), handler_class)
+    # Threaded so that open WebSocket connections do not block HTTP requests;
+    # hub.lock serializes every use of the engine and its SQLite connection.
+    server = ThreadingHTTPServer((host, port), handler_class)
+    server.ws_hub = hub
 
     if tls_cert and tls_key:
         try:

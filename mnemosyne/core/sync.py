@@ -21,7 +21,7 @@ import binascii
 import threading
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Optional, Any, Tuple
+from typing import Callable, List, Dict, Optional, Any, Tuple
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -1924,16 +1924,111 @@ class SyncEngine:
         if not loopback and hostname != "mnemosyne-sync.local":
             raise ValueError("non-loopback sync remotes require HTTPS")
 
+    def _network_remote(self, remote_url: str) -> str:
+        """Check that this engine may sync over the network; return the normalized URL."""
+        if not self.surface_only and not self.allow_unscoped_sync:
+            raise ValueError(
+                "network sync requires surface_only=True; private/unscoped DB sync is disabled"
+            )
+        remote_url = remote_url.rstrip("/")
+        self._validate_sync_remote_url(remote_url)
+        return remote_url
+
+    def pull_cursor(self, remote_url: str) -> Optional[str]:
+        """Return the stored pull cursor for ``remote_url`` (None before the first pull)."""
+        return self._meta_get(f"last_pull_cursor_{remote_url.rstrip('/')}")
+
+    def _apply_pull_page(
+        self,
+        cursor_key: str,
+        request_cursor: Optional[str],
+        response: Dict[str, Any],
+        pull_total: Dict[str, Any],
+        result: Dict[str, Any],
+    ) -> bool:
+        """Apply one pull page and store its cursor. Return True to fetch the next page.
+
+        Used by the ``sync_with`` pull loop and for WebSocket ``events`` deliveries.
+        """
+        events = list(response.get("events") or [])
+        if events:
+            authenticated_events = []
+            for event in events:
+                if not isinstance(event, dict):
+                    result["errors"].append("pull page contains a non-object event")
+                    return False
+                authenticated = dict(event)
+                authenticated["_transport_authenticated"] = True
+                authenticated_events.append(authenticated)
+            applied = self.push_changes(authenticated_events)
+            pull_total["batches"] += 1
+            pull_total["events_fetched"] += len(events)
+            for key in ("accepted", "duplicates", "conflicts", "errors"):
+                pull_total[key] += int(applied.get(key, 0) or 0)
+            if applied.get("interrupted"):
+                result["interrupted"] = True
+                return False
+            if int(applied.get("errors", 0) or 0) > 0:
+                result["errors"].append("pull page failed validation; cursor not advanced")
+                return False
+        has_more = bool(response.get("has_more"))
+        next_cursor = response.get("next_cursor")
+        if has_more and (not next_cursor or str(next_cursor) == str(request_cursor)):
+            result["errors"].append("remote reported has_more without advancing next_cursor")
+            return False
+        if next_cursor:
+            self._meta_set(cursor_key, str(next_cursor))
+        if not has_more:
+            return False
+        if not events:
+            result["errors"].append("remote reported has_more without returning events")
+            return False
+        return True
+
+    def apply_delivery(self, remote_url: str, delivery: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply a WebSocket ``events`` delivery from ``remote_url``.
+
+        The page is applied only when its ``since`` equals the stored pull cursor.
+        Otherwise nothing changes and ``needs_pull`` is True: the caller must run a
+        normal pull. ``needs_pull`` is also True when the page has more events.
+        """
+        remote_url = self._network_remote(remote_url)
+        cursor_key = f"last_pull_cursor_{remote_url}"
+        result: Dict[str, Any] = {
+            "remote": remote_url,
+            "mode": "delivery",
+            "applied": False,
+            "needs_pull": True,
+            "errors": [],
+        }
+        body = delivery.get("body")
+        if delivery.get("since") != self._meta_get(cursor_key) or not isinstance(body, dict):
+            return result
+        result["pull"] = {
+            key: 0
+            for key in ("events_fetched", "accepted", "duplicates", "conflicts", "errors", "batches")
+        }
+        more = self._apply_pull_page(
+            cursor_key, delivery.get("since"), body, result["pull"], result
+        )
+        result["applied"] = not result["errors"] and not result.get("interrupted")
+        result["needs_pull"] = more or not result["applied"]
+        return result
+
     def sync_with(
         self,
         remote_url: str,
         mode: str = "bidirectional",
         api_key: Optional[str] = None,
         encryption_key: Optional[bytes] = None,
+        request: Optional[Callable[[str, dict], Optional[dict]]] = None,
     ) -> Dict[str, Any]:
         """Run a full sync cycle with a remote sync server.
 
         *mode* can be 'push', 'pull', or 'bidirectional' (default).
+        *request* replaces the HTTP transport: it takes ``(endpoint, body)`` and
+        returns the response body; exceptions it raises go to ``result["errors"]``
+        (for example ``WebSocketSyncTransport.request``).
 
         Returns a summary dict with stats for each phase.
         """
@@ -1943,12 +2038,7 @@ class SyncEngine:
         del encryption_key  # retained for API compatibility; engine owns encryption state
         if mode not in {"push", "pull", "bidirectional"}:
             raise ValueError(f"unsupported sync mode: {mode}")
-        if not self.surface_only and not self.allow_unscoped_sync:
-            raise ValueError(
-                "network sync requires surface_only=True; private/unscoped DB sync is disabled"
-            )
-        remote_url = remote_url.rstrip("/")
-        self._validate_sync_remote_url(remote_url)
+        remote_url = self._network_remote(remote_url)
 
         result: Dict[str, Any] = {
             "remote": remote_url,
@@ -1984,6 +2074,12 @@ class SyncEngine:
             headers["Authorization"] = f"Bearer {api_key}"
 
         def _post(endpoint: str, body: dict) -> Optional[dict]:
+            if request is not None:
+                try:
+                    return request(endpoint, body)
+                except Exception as exc:
+                    result["errors"].append(f"{endpoint}: {exc}")
+                    return None
             url = f"{remote_url.rstrip('/')}{endpoint}"
             data = json.dumps(body, default=str).encode("utf-8")
             request_headers = dict(headers)
@@ -1991,11 +2087,11 @@ class SyncEngine:
                 request_headers["X-Mnemosyne-Body-MAC"] = hmac.new(
                     api_key.encode("utf-8"), data, hashlib.sha256
                 ).hexdigest()
-            request = _request.Request(
+            http_request = _request.Request(
                 url, data=data, headers=request_headers, method="POST"
             )
             try:
-                with _request.urlopen(request, timeout=30) as response:
+                with _request.urlopen(http_request, timeout=30) as response:
                     return json.loads(
                         self._read_bounded_http_response(response).decode("utf-8")
                     )
@@ -2110,7 +2206,6 @@ class SyncEngine:
                 "batches": 0,
             }
             while True:
-                request_cursor = pull_cursor
                 response = _post(
                     "/sync/pull",
                     {
@@ -2119,51 +2214,11 @@ class SyncEngine:
                         "limit": page_size,
                     },
                 )
-                if response is None:
-                    break
-                events = list(response.get("events") or [])
-                if events:
-                    authenticated_events = []
-                    for event in events:
-                        if not isinstance(event, dict):
-                            result["errors"].append(
-                                "pull page contains a non-object event"
-                            )
-                            authenticated_events = []
-                            break
-                        authenticated = dict(event)
-                        authenticated["_transport_authenticated"] = True
-                        authenticated_events.append(authenticated)
-                    if not authenticated_events:
-                        break
-                    applied = self.push_changes(authenticated_events)
-                    pull_total["batches"] += 1
-                    pull_total["events_fetched"] += len(events)
-                    for key in ("accepted", "duplicates", "conflicts", "errors"):
-                        pull_total[key] += int(applied.get(key, 0) or 0)
-                    if applied.get("interrupted"):
-                        result["interrupted"] = True
-                        break
-                    if int(applied.get("errors", 0) or 0) > 0:
-                        result["errors"].append("pull page failed validation; cursor not advanced")
-                        break
-                has_more = bool(response.get("has_more"))
-                next_cursor = response.get("next_cursor")
-                if has_more and (
-                    not next_cursor or str(next_cursor) == str(request_cursor)
+                if response is None or not self._apply_pull_page(
+                    cursor_key, pull_cursor, response, pull_total, result
                 ):
-                    result["errors"].append(
-                        "remote reported has_more without advancing next_cursor"
-                    )
                     break
-                if next_cursor:
-                    pull_cursor = str(next_cursor)
-                    self._meta_set(cursor_key, pull_cursor)
-                if not has_more:
-                    break
-                if not events:
-                    result["errors"].append("remote reported has_more without returning events")
-                    break
+                pull_cursor = self._meta_get(cursor_key)
             result["pull"] = pull_total
 
         if not result["errors"]:
@@ -2316,3 +2371,105 @@ class SyncEngine:
                 result["remote_error"] = str(exc)
 
         return result
+
+
+class WebSocketSyncTransport:
+    """One WebSocket connection to a relay (see docs/sync-websocket.md).
+
+    ``request`` has the contract of the HTTP transport in ``SyncEngine.sync_with``
+    and can be passed there as ``request=``. ``events`` deliveries that arrive
+    while a request waits for its response are kept for ``next_delivery``.
+    After any socket error ``broken`` is True; open a new transport to reconnect.
+    """
+
+    _OPS = {"/sync/push": "push", "/sync/pull": "pull", "/sync/status": "status"}
+
+    def __init__(
+        self,
+        remote_url: str,
+        api_key: Optional[str] = None,
+        timeout: float = 30.0,
+        max_size: int = 10 * 1024 * 1024,
+    ) -> None:
+        try:
+            from websockets.sync.client import connect
+        except ImportError as exc:
+            raise RuntimeError(
+                "WebSocket sync needs the 'websockets' package: "
+                "pip install 'mnemosyne-memory[sync]'"
+            ) from exc
+        remote_url = remote_url.rstrip("/")
+        SyncEngine._validate_sync_remote_url(remote_url)
+        self.api_key = api_key
+        self.timeout = timeout
+        self.broken = False
+        self._deliveries: List[Dict[str, Any]] = []
+        self._next_id = 0
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        # http://host -> ws://host, https://host -> wss://host
+        # __enter__ opens the connection the same way on websockets 13 to 17+;
+        # calling connect() without a with-block warns on 17.
+        self.ws = connect(
+            "ws" + remote_url[len("http"):] + "/sync/ws",
+            additional_headers=headers,
+            max_size=max_size,
+            open_timeout=timeout,
+        ).__enter__()
+
+    def _call(self, op: str, body: dict) -> dict:
+        self._next_id += 1
+        # ponytail: no client-side size check; a push page over the relay's
+        # 10 MiB message limit closes the socket (code 1009), as HTTP answers
+        # 413. Split pages by bytes if large payloads become common.
+        body_text = json.dumps(body, default=str)
+        message = {"v": 1, "id": self._next_id, "op": op, "body": body_text}
+        if self.api_key:
+            message["mac"] = hmac.new(
+                self.api_key.encode("utf-8"), body_text.encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+        try:
+            self.ws.send(json.dumps(message))
+            while True:
+                reply = json.loads(self.ws.recv(timeout=self.timeout))
+                if reply.get("op") == "events" and "id" not in reply:
+                    self._deliveries.append(reply)
+                    continue
+                if reply.get("id") != self._next_id:
+                    raise RuntimeError("WebSocket response does not match the request id")
+                break
+        except Exception:
+            self.broken = True  # a late or lost response makes the stream unusable
+            raise
+        if not reply.get("ok"):
+            raise RuntimeError(f"WebSocket {reply.get('status')}: {reply.get('error')}")
+        if not isinstance(reply.get("body"), dict):
+            raise RuntimeError("WebSocket response body is not an object")
+        return reply["body"]
+
+    def request(self, endpoint: str, body: dict) -> dict:
+        return self._call(self._OPS[endpoint], body)
+
+    def hello(self, device_id: str, cursor: Optional[str]) -> dict:
+        return self._call("hello", {"device_id": device_id, "cursor": cursor})
+
+    def next_delivery(self, timeout: float) -> Optional[Dict[str, Any]]:
+        """Return the next ``events`` delivery, or None after ``timeout`` seconds."""
+        if self._deliveries:
+            return self._deliveries.pop(0)
+        try:
+            message = json.loads(self.ws.recv(timeout=timeout))
+        except TimeoutError:
+            return None
+        except Exception:
+            self.broken = True
+            raise
+        if message.get("op") != "events":
+            self.broken = True
+            raise RuntimeError("unexpected WebSocket message without a request")
+        return message
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except Exception:
+            pass
