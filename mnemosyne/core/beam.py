@@ -2273,6 +2273,13 @@ def _init_beam_locked(db_path: Path) -> BeamInitResult:
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_wm_event_date ON working_memory(event_date)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_em_event_date ON episodic_memory(event_date)")
 
+    # --- Memory tags (RFC 0001): every row carries its scope:<scope> tag ---
+    for _table in ("working_memory", "episodic_memory"):
+        _add_column_if_missing(conn, _table, "tags", "TEXT DEFAULT '[]'")
+        # ponytail: runs on every init, one LIKE scan per table; gate it on a
+        # schema marker if init time on very large stores matters.
+        _backfill_scope_tags(conn, _table)
+
     return BeamInitResult(
         vec_dim_mismatch=vec_dim_mismatch,
         existing_dim=existing_dim,
@@ -2894,6 +2901,164 @@ def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, co
             f"DEFAULT {actual[4] if actual and len(actual) >= 5 else '?'}"
         )
     return False
+
+
+# --- Memory tags (RFC 0001) ---
+_MAX_TAG_LEN = 128
+_MAX_TAGS = 64
+_TAG_MODES = ("any", "all", "context")
+
+
+def _parse_tags(raw) -> List[str]:
+    """Tolerant read of a stored tags column.
+
+    Handles NULL, empty string, malformed JSON, and non-list JSON without
+    raising. Recall must never crash on a bad tags value.
+    """
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        parsed = raw
+    else:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    return [t for t in parsed if isinstance(t, str) and t]
+
+
+def _normalize_tags(tags, scope: Optional[str] = None) -> List[str]:
+    """Validate caller tags; return the sorted unique set to store.
+
+    ``namespace:value`` tags lowercase the namespace and keep the value's
+    case; bare tags are lowercased whole. ``scope`` adds the reserved
+    ``scope:<scope>`` tag, and a different ``scope:*`` tag in ``tags`` raises.
+    """
+    if isinstance(tags, str):
+        raise TypeError("tags must be a list of strings, not a string")
+    out = set()
+    for tag in tags or []:
+        if not isinstance(tag, str):
+            raise TypeError("tags must be strings")
+        tag = tag.strip()
+        if not tag:
+            raise ValueError("empty tag")
+        if ":" in tag:
+            namespace, value = tag.split(":", 1)
+            namespace = namespace.strip().lower()
+            value = value.strip()
+            if not namespace or not value or not re.fullmatch(r"[a-z0-9_-]+", namespace):
+                raise ValueError(f"invalid tag: {tag!r}")
+            tag = f"{namespace}:{value}"
+        else:
+            tag = tag.lower()
+        if len(tag) > _MAX_TAG_LEN:
+            raise ValueError(f"tag too long (>{_MAX_TAG_LEN}): {tag[:32]}...")
+        out.add(tag)
+
+    if scope:
+        scope_tag = f"scope:{scope.strip().lower()}"
+        # Conflict rule: a scope:* tag that disagrees with scope= is rejected.
+        conflicting = {t for t in out if t.startswith("scope:") and t != scope_tag}
+        if conflicting:
+            raise ValueError(
+                f"scope tag conflict: scope={scope!r} but tags has {sorted(conflicting)}"
+            )
+        out.add(scope_tag)
+
+    if len(out) > _MAX_TAGS:
+        raise ValueError(f"too many tags (>{_MAX_TAGS}): {len(out)}")
+    return sorted(out)
+
+
+def _content_tags(tags) -> FrozenSet[str]:
+    """Tags that make a memory distinct; ``scope:`` is visibility metadata."""
+    return frozenset(t for t in _parse_tags(tags) if not t.startswith("scope:"))
+
+
+def _tags_with_scope(raw, scope: Optional[str]) -> str:
+    """Stored tags JSON: the non-scope tags of ``raw`` plus the row's scope tag."""
+    tags = set(_content_tags(raw))
+    tags.add(f"scope:{(scope or 'session').strip().lower()}")
+    return json.dumps(sorted(tags))
+
+
+def _match_tags(memory_tags, requested, mode: str) -> bool:
+    memory_tags = set(memory_tags or [])
+    requested = set(requested or [])
+    if mode not in _TAG_MODES:
+        raise ValueError(f"unknown tag_mode: {mode}")
+    if not requested:
+        return True
+    if mode == "any":
+        return bool(memory_tags & requested)
+    if mode == "all":
+        return requested <= memory_tags
+    # context: requested tags describe where the caller is. Per requested
+    # namespace, a memory with no tag there applies everywhere; one with tags
+    # there must share at least one. scope: is visibility, not context.
+    for namespace in {t.partition(":")[0] if ":" in t else "" for t in requested} - {"scope"}:
+        own = {t for t in memory_tags if (t.partition(":")[0] if ":" in t else "") == namespace}
+        if own and not own & requested:
+            return False
+    return True
+
+
+def _backfill_scope_tags(conn, table: str) -> None:
+    """Give rows without a ``scope:`` tag their ``scope:<scope>`` tag. Idempotent."""
+    rows = conn.execute(
+        f"SELECT id, scope, tags FROM {table} "
+        "WHERE tags IS NULL OR tags NOT LIKE '%\"scope:%'"
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            f"UPDATE {table} SET tags = ? WHERE id = ?",
+            (_tags_with_scope(row["tags"], row["scope"]), row["id"]),
+        )
+    if rows:
+        conn.commit()
+
+
+_TAG_TIER_TABLES = {
+    "working": "working_memory",
+    "episodic": "episodic_memory",
+    "memoria_source": "working_memory",
+}
+
+
+def _attach_result_tags(conn, results: List[Dict]) -> List[Dict]:
+    """Set ``tags`` on recall result dicts: one id lookup per memory table.
+
+    Rows from no memory table (MEMORIA context, facts) get ``[]``. A stored
+    value without a scope tag falls back to the row's scope (RFC safety net).
+    """
+    def _key(r):
+        table = _TAG_TIER_TABLES.get(r.get("tier"))
+        if table is None:
+            return None
+        return table, r.get("source_memory_id") if r.get("tier") == "memoria_source" else r.get("id")
+
+    pending = [r for r in results if isinstance(r, dict) and "tags" not in r]
+    wanted: Dict[str, set] = {}
+    for r in pending:
+        key = _key(r)
+        if key is not None and key[1]:
+            wanted.setdefault(key[0], set()).add(key[1])
+    found = {}
+    for table, ids in wanted.items():
+        rows = _select_recall_rows_by_ids(
+            conn, f"SELECT id, scope, tags FROM {table} WHERE id IN ({{placeholders}})", list(ids)
+        )
+        for row in rows:
+            tags = _parse_tags(row["tags"])
+            if not any(t.startswith("scope:") for t in tags):
+                tags = json.loads(_tags_with_scope(tags, row["scope"]))
+            found[(table, row["id"])] = sorted(set(tags))
+    for r in pending:
+        r["tags"] = found.get(_key(r), [])
+    return results
 
 
 @dataclass(frozen=True)
@@ -6641,17 +6806,23 @@ class BeamMemory:
     # ------------------------------------------------------------------
     # Working Memory
     # ------------------------------------------------------------------
-    def _find_duplicate(self, content: str) -> Optional[str]:
+    def _find_duplicate(self, content: str, tags=None) -> Optional[str]:
         """Check if exact same content already exists in working_memory for this session.
-        Returns the existing memory_id if found, else None."""
+        Returns the existing memory_id if found, else None.
+
+        Rows with different non-scope tags are different memories ("run npm
+        test" under project:a and project:b). scope: tags are ignored here so
+        a re-remember can still change a row's scope."""
         cursor = self.conn.cursor()
         cursor.execute("""
-            SELECT id FROM working_memory
+            SELECT id, tags FROM working_memory
             WHERE session_id = ? AND content = ?
-            LIMIT 1
         """, (self.session_id, content))
-        row = cursor.fetchone()
-        return row["id"] if row else None
+        wanted = _content_tags(tags)
+        for row in cursor.fetchall():
+            if _content_tags(row["tags"]) == wanted:
+                return row["id"]
+        return None
 
     def _emit_event(self, event_type, memory_id: str, content: str = None,
                     source: str = None, importance: float = None,
@@ -6688,6 +6859,7 @@ class BeamMemory:
                  dedupe: bool = True,
                  author_id: str = None,
                  author_type: str = None,
+                 tags: Optional[List[str]] = None,
                  _write_kind: object = "public",
                  _write_policy=None,
                  _write_policy_content: Optional[str] = None) -> Optional[str]:
@@ -6717,6 +6889,10 @@ class BeamMemory:
                 is never mutated. None falls back to self.author_id.
             author_type: Per-write author type, same override semantics.
                 (mirrors the C12.b clamp at the hermes_memory_provider boundary).
+            tags: Optional ``namespace:value`` tags (RFC 0001). The row always
+                also stores ``scope:<scope>``; a conflicting ``scope:*`` tag
+                raises ValueError. Exact-content dedup only folds into a row
+                with the same non-scope tags.
             memory_type: Optional explicit MemoryType value (e.g. 'artifact').
                 Overrides the content classifier entirely -- the classifier is
                 not consulted when this is supplied. Unrecognized labels log a
@@ -6741,6 +6917,9 @@ class BeamMemory:
                 dedup-update path applies memory_type via COALESCE, so an
                 explicit type on a colliding write retypes the existing row.
         """
+        # Caller input errors raise before any policy decision or write.
+        tags = _normalize_tags(tags, scope or "session")
+
         # This is the common policy boundary for every public content gateway.
         # It runs before sanitization, deduplication, blob writes, or SQL.
         from mnemosyne.core.filters import (
@@ -6831,13 +7010,16 @@ class BeamMemory:
         # does not take the writer lock, so that snapshot stays caller-managed
         # and can still raise SQLITE_BUSY_SNAPSHOT.
         with _write_locked_transaction(self.conn):
-            existing_id = self._find_duplicate(content) if dedupe else None
+            existing_id = self._find_duplicate(content, tags) if dedupe else None
             if existing_id:
                 cursor = self.conn.cursor()
+                # The duplicate has the same non-scope tags, so writing the
+                # new set only moves its scope tag along with the scope column.
                 cursor.execute("""
                     UPDATE working_memory
                     SET importance = MAX(importance, ?), timestamp = ?, source = ?,
                         valid_until = COALESCE(?, valid_until),
+                        tags = CASE WHEN ? IS NULL THEN tags ELSE ? END,
                         scope = COALESCE(?, scope),
                         author_id = COALESCE(?, author_id),
                         author_type = COALESCE(?, author_type),
@@ -6849,7 +7031,7 @@ class BeamMemory:
                         consolidation_claimed_at = NULL
                     WHERE id = ? AND session_id = ?
                 """, (importance, datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), source,
-                      valid_until, scope,
+                      valid_until, scope, json.dumps(tags), scope,
                       _write_author_id, _write_author_type, self.channel_id,
                       memory_type,
                       veracity, veracity,
@@ -6862,11 +7044,12 @@ class BeamMemory:
                 cursor.execute("""
                     INSERT INTO working_memory
                     (id, content, source, timestamp, session_id, importance, metadata_json, valid_until, scope,
-                     author_id, author_type, channel_id, veracity, memory_type, trust_tier)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     author_id, author_type, channel_id, veracity, memory_type, trust_tier, tags)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (memory_id, content, source, timestamp, self.session_id, importance,
                       json.dumps(metadata or {}), valid_until, scope,
-                      _write_author_id, _write_author_type, self.channel_id, veracity, memory_type, trust_tier))
+                      _write_author_id, _write_author_type, self.channel_id, veracity, memory_type, trust_tier,
+                      json.dumps(tags)))
 
         if existing_id:
             # Cache failures must not turn a committed dedup update into a retry.
@@ -7048,7 +7231,7 @@ class BeamMemory:
         """
         Batch insert into working_memory for high-throughput ingestion.
         Each item dict should have keys: content, source, importance,
-        metadata (optional), veracity (optional).
+        metadata (optional), veracity (optional), tags (optional).
 
         Legal veracity values: 'stated', 'inferred', 'tool', 'imported',
         'unknown'. None / empty / whitespace silently → 'unknown'.
@@ -7122,6 +7305,11 @@ class BeamMemory:
         CHANGELOG.
         """
         from mnemosyne.core.filters import admit_memory_write, current_write_policy
+        # Batch rows take the scope column default ('global'); validate every
+        # item's tags before any row is written.
+        tags_by_position = [
+            json.dumps(_normalize_tags(item.get("tags"), "global")) for item in items
+        ]
         policy = current_write_policy()
         result_ids: List[Optional[str]] = [None] * len(items)
         admitted_items = []
@@ -7201,8 +7389,8 @@ class BeamMemory:
             meta_by_id[memory_id] = (item_source, item_veracity)
             cursor.execute("""
                 INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, metadata_json,
-                author_id, author_type, channel_id, memory_type, veracity, trust_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                author_id, author_type, channel_id, memory_type, veracity, trust_tier, tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 memory_id,
                 item["content"],
@@ -7217,6 +7405,7 @@ class BeamMemory:
                 item_type,
                 item_veracity,
                 trust_tier,
+                tags_by_position[admitted_positions[len(ids) - 1]],
             ))
         self.conn.commit()
         
@@ -8850,14 +9039,25 @@ class BeamMemory:
         with _guarded_transaction(self.conn):
             if _claim_stamp is not None:
                 self._require_sleep_claim(source_wm_ids, _claim_stamp)
+            # A summary holds wherever any of its sources holds: the union of
+            # their non-scope tags, plus this row's own scope tag.
+            # ponytail: the union is not capped at _MAX_TAGS; dropping a tag
+            # would change where the summary applies.
+            source_tags = set()
+            for _row in _select_recall_rows_by_ids(
+                self.conn, "SELECT id, tags FROM working_memory WHERE id IN ({placeholders})",
+                list(source_wm_ids),
+            ):
+                source_tags |= _content_tags(_row["tags"])
             cursor.execute("""
                 INSERT INTO episodic_memory
                 (id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, scope,
-                 author_id, author_type, channel_id, memory_type, veracity, tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 author_id, author_type, channel_id, memory_type, veracity, tier, tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (memory_id, _sanitize_utf8(summary), source, timestamp, self.session_id, importance,
                   json.dumps(metadata or {}), ",".join(source_wm_ids), valid_until, scope,
-                  self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier))
+                  self.author_id, self.author_type, self.channel_id, ep_type, row_veracity, row_tier,
+                  _tags_with_scope(sorted(source_tags), scope)))
             rowid = cursor.lastrowid
 
             # Apply post-insert field overrides inside the same transaction.
@@ -10160,6 +10360,9 @@ class BeamMemory:
                fts_weight: float = None,
                importance_weight: float = None,
                explain: bool = False,
+               scope: Optional[str] = None,
+               tags: Optional[List[str]] = None,
+               tag_mode: str = "all",
                _cross_session: Optional[bool] = None,
                _skip_provenance: bool = False,
                _resolved_weights: Optional[_RecallWeightSnapshot] = None,
@@ -10210,6 +10413,18 @@ class BeamMemory:
                 No content-global/session-global exclusion or time window.
                 Explicit recall without this opt-in argument is unchanged.
 
+        Tag filtering (RFC 0001):
+            tags: Only return memories whose stored tags match. scope="x" is
+                shorthand for the tag "scope:x". None (default) = no filter,
+                ranking and candidates unchanged.
+            tag_mode: "all" (default) = every requested tag; "any" = at least
+                one; "context" = the tags describe the caller's context: per
+                requested namespace, a memory matches if it has no tag in that
+                namespace or shares one requested tag there (scope: ignored).
+            With a filter the candidate pool widens to max(top_k * 5, 100)
+            before filtering, then trims to top_k. Every result carries a
+            "tags" list.
+
         Polyphonic recall (E5, gated by MNEMOSYNE_POLYPHONIC_RECALL=1):
             When the env flag is set to "1", recall delegates to
             PolyphonicRecallEngine (mnemosyne/core/polyphonic_recall.py).
@@ -10222,6 +10437,12 @@ class BeamMemory:
             below runs unchanged. Zero behavior change for production.
         """
         cross_session = _cross_session_enabled() if _cross_session is None else _cross_session
+        if tag_mode not in _TAG_MODES:
+            raise ValueError(f"unknown tag_mode: {tag_mode}")
+        requested_tags = _normalize_tags(tags, scope) if (tags or scope) else []
+
+        def _tag_ok(result: Dict) -> bool:
+            return _match_tags(result.get("tags"), requested_tags, tag_mode)
 
         # E5 feature flag -- read per call so operators can toggle
         # without rebuilding BeamMemory (critical for A/B experiments
@@ -10240,7 +10461,12 @@ class BeamMemory:
                 cross_session=cross_session,
                 exclude_captures=exclude_captures,
                 _track_recall=_track_recall,
+                _tag_filter=_tag_ok if requested_tags else None,
             )
+            _attach_result_tags(self.conn, poly_results)
+            if requested_tags:
+                # The MEMORIA supplement joins after the in-engine filter.
+                poly_results = [r for r in poly_results if _tag_ok(r)]
             # [C4] Polyphonic path diagnostics. The linear-path recording
             # below (record_call / record_tier_hits at the end of recall())
             # is unreachable when POLYPHONIC_RECALL=1 because this branch
@@ -10297,6 +10523,12 @@ class BeamMemory:
                 }
             return _cap_recall_results(poly_results)
 
+        # A tag filter runs on the ranked candidates, so widen the pool first;
+        # top_k is restored before the final slice.
+        result_top_k = top_k
+        if requested_tags:
+            top_k = max(top_k * 5, 100)
+
         results = []
         query_lower = query.lower()
         query_words = _recall_tokens(query_lower)
@@ -10348,7 +10580,7 @@ class BeamMemory:
             from mnemosyne.core.recall_diagnostics import RecallExplainTrace
             _explain_trace = RecallExplainTrace(
                 query=query,
-                top_k=top_k,
+                top_k=result_top_k,
                 engine="linear",
                 filters={
                     "from_date": from_date,
@@ -11492,6 +11724,10 @@ class BeamMemory:
                     or not _is_bare_literal_flag_collision(query_lower, literal_content)):
                 filtered_results.append(result)
         results = filtered_results
+        if requested_tags:
+            _attach_result_tags(self.conn, results)
+            results = [r for r in results if _tag_ok(r)]
+            top_k = result_top_k
         _ranked_results_for_explain = list(results) if _explain_trace is not None else None
         final_results = results[:top_k]
 
@@ -11604,6 +11840,11 @@ class BeamMemory:
             except Exception:
                 logger.debug("fact recall integration failed (non-fatal)", exc_info=True)
 
+        _attach_result_tags(self.conn, final_results)
+        if requested_tags:
+            # Only the untagged fact-recall rows above can still fail here.
+            final_results = [r for r in final_results if _tag_ok(r)]
+
         if _explain_trace is not None:
             _explain_trace.set_embedding(
                 available=embeddings_available,
@@ -11647,8 +11888,9 @@ class BeamMemory:
     # 20: Bounded CJK supplement for linear working-memory recall.
     # 21: UTC-Z timestamps remain temporally eligible on Python 3.10.
     # 22: polyphonic voices return the requested top_k.
+    # 23: results carry a tags list (RFC 0001).
     # Recheck the actual predecessor before each semantic integration.
-    _ENHANCED_RECALL_CACHE_VERSION = 22
+    _ENHANCED_RECALL_CACHE_VERSION = 23
     # NOTE: the key carries the env MNEMOSYNE_VEC_TYPE, not the table's
     # live DDL type — a reindex under a different type without a version
     # bump serves stale admission/ranking. Reindex flows must bump.
@@ -12268,7 +12510,8 @@ class BeamMemory:
                            memory_type: Optional[str] = None,
                            cross_session: Optional[bool] = None,
                            exclude_captures: Optional[ExclusionSnapshot] = None,
-                           _track_recall: bool = True) -> List[Dict]:
+                           _track_recall: bool = True,
+                           _tag_filter: Optional[Callable[[Dict], bool]] = None) -> List[Dict]:
         """[E5] Polyphonic recall path.
 
         Delegates to PolyphonicRecallEngine when MNEMOSYNE_POLYPHONIC_RECALL=1.
@@ -12331,7 +12574,8 @@ class BeamMemory:
             polyphonic_results = engine.recall(
                 query=query,
                 query_embedding=query_embedding,
-                top_k=top_k * 2,  # over-fetch for filter dropouts
+                # over-fetch for filter dropouts; wider for a tag filter
+                top_k=max(top_k * 5, 100) if _tag_filter else top_k * 2,
                 # Explicit source=/topic= filters must not be pre-empted by
                 # the default dense-source exclusion (dialog / honcho /
                 # consolidated rows) inside the vector voice — the caller
@@ -12427,6 +12671,9 @@ class BeamMemory:
         # rather than relying on the diversity rerank to handle
         # summary↔source duplicates implicitly.
         final = self._dedup_cross_tier_summary_links(final)
+        _attach_result_tags(self.conn, final)
+        if _tag_filter is not None:
+            final = [r for r in final if _tag_filter(r)]
         final = final[:top_k]
         # Rebuild recall_count attribution lists from the deduped final
         # so dropped duplicates aren't credited with a recall.
@@ -14883,7 +15130,7 @@ class BeamMemory:
                    metadata_json, valid_until, superseded_by, scope,
                    recall_count, last_recalled, created_at, veracity,
                    consolidated_at, consolidation_claimed_at,
-                   event_date, event_date_precision, pinned, channel_id, trust_tier
+                   event_date, event_date_precision, pinned, channel_id, trust_tier, tags
             FROM working_memory
             ORDER BY session_id, timestamp
         """)
@@ -14894,7 +15141,7 @@ class BeamMemory:
             SELECT rowid, id, content, source, timestamp, session_id, importance,
                    metadata_json, summary_of, valid_until, superseded_by, scope,
                    recall_count, last_recalled, created_at,
-                   event_date, event_date_precision, channel_id, trust_tier
+                   event_date, event_date_precision, channel_id, trust_tier, tags
             FROM episodic_memory
             ORDER BY session_id, timestamp
         """)
@@ -15025,8 +15272,8 @@ class BeamMemory:
                 (id, content, source, timestamp, session_id, importance, metadata_json,
                  valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
                  veracity, consolidated_at, consolidation_claimed_at,
-                 event_date, event_date_precision, pinned, channel_id, trust_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_date, event_date_precision, pinned, channel_id, trust_tier, tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -15047,6 +15294,8 @@ class BeamMemory:
                 # Missing keys retain the old import defaults; explicit NULL
                 # provenance must survive without adopting the reader's channel.
                 item.get("channel_id"), item.get("trust_tier", "STATED"),
+                # Pre-tags exports get just the scope tag.
+                _tags_with_scope(item.get("tags"), item.get("scope", "session")),
             ))
         self.conn.commit()
         try:
@@ -15138,8 +15387,8 @@ class BeamMemory:
                 INSERT INTO episodic_memory
                 (id, content, source, timestamp, session_id, importance, metadata_json,
                  summary_of, valid_until, superseded_by, scope, recall_count, last_recalled, created_at,
-                 event_date, event_date_precision, channel_id, trust_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 event_date, event_date_precision, channel_id, trust_tier, tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 mid, item.get("content"), item.get("source"), _ts_for_insert,
                 item.get("session_id", "default"), item.get("importance", 0.5),
@@ -15149,6 +15398,7 @@ class BeamMemory:
                 item.get("last_recalled"), item.get("created_at"),
                 *_sanitize_import_event_date(item.get("event_date"), item.get("event_date_precision")),
                 item.get("channel_id"), item.get("trust_tier", "STATED"),
+                _tags_with_scope(item.get("tags"), item.get("scope", "session")),
             ))
             new_rowid = cursor.lastrowid
             old_to_new_rowid[item.get("rowid")] = new_rowid

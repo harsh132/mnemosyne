@@ -256,6 +256,8 @@ Search only the shared Mnemosyne surface DB.
 |-----------|------|----------|---------|
 | `query` | `string` | yes | *(none)* |
 | `limit` | `integer` | no | `5` |
+| `tags` | `array \| string` | no | *(none)* |
+| `tag_mode` | `enum[all, any, context]` | no | `all` |
 
 ### 23. `mnemosyne_shared_remember`
 
@@ -268,6 +270,7 @@ Store compact cross-agent surface memory in a dedicated shared Mnemosyne DB. Use
 | `importance` | `number` | no | `0.8` |
 | `veracity` | `string` | no | `unknown` |
 | `metadata` | `object` | no | `{}` |
+| `tags` | `array \| string` | no | *(none)* |
 
 ### 24. `mnemosyne_shared_stats`
 

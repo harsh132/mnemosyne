@@ -108,6 +108,16 @@ SHARED_REMEMBER_SCHEMA = {
             "importance": {"type": "number", "description": "Importance 0.0-1.0. Default 0.8.", "default": 0.8},
             "veracity": {"type": "string", "description": "stated | inferred | tool | imported | unknown", "default": "unknown"},
             "metadata": {"type": "object", "description": "Optional metadata object.", "default": {}},
+            "tags": {
+                "type": ["array", "string"],
+                "items": {"type": "string"},
+                "description": (
+                    "Optional namespace:value tags saying where this memory applies, as a list "
+                    "or a comma-separated string, e.g. \"device:poseidon,project:esp32-p4\". "
+                    "Omit, or pass \"global\" alone, for a memory that applies everywhere. "
+                    "The same content with different tags is a separate memory."
+                ),
+            },
         },
         "required": ["content"],
     },
@@ -121,6 +131,25 @@ SHARED_RECALL_SCHEMA = {
         "properties": {
             "query": {"type": "string"},
             "limit": {"type": "integer", "default": 5},
+            "tags": {
+                "type": ["array", "string"],
+                "items": {"type": "string"},
+                "description": (
+                    "Optional tag filter, as a list or a comma-separated string. "
+                    "Omit for no filter."
+                ),
+            },
+            "tag_mode": {
+                "type": "string",
+                "enum": ["all", "any", "context"],
+                "default": "all",
+                "description": (
+                    "all = memory has every tag; any = memory has at least one; "
+                    "context = tags describe your current context (e.g. device:x, "
+                    "project:y): a memory matches unless it is tagged for a different "
+                    "value in one of those namespaces, so untagged memories also match."
+                ),
+            },
         },
         "required": ["query"],
     },

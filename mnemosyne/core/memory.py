@@ -607,6 +607,7 @@ class Mnemosyne:
                  trust_tier: str = None,
                  memory_type: str = None,
                  dedupe: bool = True,
+                 tags: Optional[List[str]] = None,
                  _write_kind: object = "public") -> Optional[str]:
         """
         Store a memory directly to SQLite.
@@ -626,6 +627,8 @@ class Mnemosyne:
                 content classifier. See BeamMemory.remember.
             dedupe: When False, always write a new row instead of folding into
                 an exact content match. See BeamMemory.remember.
+            tags: Optional ``namespace:value`` tags; ``scope:<scope>`` is
+                always added. See BeamMemory.remember.
 
         Returns:
             memory_id on success, or None if the content was filtered by
@@ -687,6 +690,7 @@ class Mnemosyne:
                 trust_tier=trust_tier,
                 memory_type=memory_type,
                 dedupe=dedupe,
+                tags=tags,
                 _write_kind=_write_kind,
                 _write_policy=policy,
                 _write_policy_content=content,
@@ -746,7 +750,10 @@ class Mnemosyne:
                vec_weight: float = None,
                fts_weight: float = None,
                importance_weight: float = None,
-               explain: bool = False) -> List[Dict]:
+               explain: bool = False,
+               scope: Optional[str] = None,
+               tags: Optional[List[str]] = None,
+               tag_mode: str = "all") -> List[Dict]:
         """
         Search memories with hybrid relevance scoring.
         Uses BEAM episodic + working memory retrieval (sqlite-vec + FTS5).
@@ -754,8 +761,18 @@ class Mnemosyne:
         Supports multi-agent identity filtering: author_id, author_type, channel_id.
         Supports temporal scoring: temporal_weight, query_time, temporal_halflife.
         Supports scoring weight overrides: vec_weight, fts_weight, importance_weight.
+        Supports tag filtering: scope, tags, tag_mode (see BeamMemory.recall).
         """
         import os as _os
+        # Only forward tag arguments that are set, so callers that never
+        # filter by tag reach BEAM with exactly the arguments they had before.
+        tag_kwargs = {
+            key: value
+            for key, value in (("scope", scope), ("tags", tags))
+            if value
+        }
+        if tag_mode != "all":
+            tag_kwargs["tag_mode"] = tag_mode
         if _os.environ.get("MNEMOSYNE_ENHANCED_RECALL", "0") == "1":
             return self.beam.recall_enhanced(query, top_k=top_k,
                                              from_date=from_date, to_date=to_date,
@@ -768,7 +785,8 @@ class Mnemosyne:
                                              vec_weight=vec_weight,
                                              fts_weight=fts_weight,
                                              importance_weight=importance_weight,
-                                             explain=explain)
+                                             explain=explain,
+                                             **tag_kwargs)
         return self.beam.recall(query, top_k=top_k,
                                 from_date=from_date, to_date=to_date,
                                 source=source, topic=topic,
@@ -780,7 +798,8 @@ class Mnemosyne:
                                 vec_weight=vec_weight,
                                 fts_weight=fts_weight,
                                 importance_weight=importance_weight,
-                                explain=explain)
+                                explain=explain,
+                                **tag_kwargs)
 
     def _emit_wrapper(self, event_type: str, memory_id: str, **kwargs) -> None:
         """Emit a streaming event through the Mnemosyne wrapper layer."""

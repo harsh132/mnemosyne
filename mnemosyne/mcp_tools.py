@@ -33,8 +33,10 @@ except ImportError:
 
 from mnemosyne.core.beam import (
     BeamMemory,
+    _TAG_MODES,
     _cross_session_enabled,
     _guarded_transaction,
+    _normalize_tags,
     _session_scope_filter,
     _session_scope_params,
 )
@@ -475,6 +477,17 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     return response
 
 
+def _shared_tags_argument(raw: Any) -> List[str]:
+    """Shared-tool ``tags``: a list of strings or one comma-separated string."""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        raw = [t for t in raw.split(",") if t.strip()]  # "a:b," is fine
+    if not isinstance(raw, list):
+        raise TypeError("tags must be a list of strings or a comma-separated string")
+    return [t.strip() if isinstance(t, str) else t for t in raw]
+
+
 def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Handle mnemosyne_shared_remember tool call."""
     content = (arguments.get("content") or "").strip()
@@ -489,11 +502,25 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     metadata = arguments.get("metadata") or {}
     if not isinstance(metadata, dict):
         return {"error": "metadata must be an object"}
+    try:
+        tags = [
+            t for t in _normalize_tags(_shared_tags_argument(arguments.get("tags")), "global")
+            if t != "scope:global"
+        ]
+    except (TypeError, ValueError) as exc:
+        return {"error": f"invalid tags: {exc}"}
+    if "global" in tags:
+        # "global" is the explicit "applies everywhere" answer: no tags.
+        if len(tags) > 1:
+            return {"error": "tag 'global' cannot be combined with other tags"}
+        tags = []
 
     surface_beam = _create_surface_instance()
     import hashlib
     normalized = " ".join(str(content).lower().split())
-    content_hash = hashlib.sha256(f"surface:v1:{normalized}".encode("utf-8")).hexdigest()[:24]
+    # Untagged ids keep the pre-tags formula, so existing ids never change.
+    hash_input = f"surface:v1:{','.join(tags)}|{normalized}" if tags else f"surface:v1:{normalized}"
+    content_hash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:24]
     prefixes = ("surface meta:", "surface preference:", "surface correction:", "surface identity:", "surface fact:")
     if content.lower().startswith(prefixes):
         surface_content = content
@@ -511,6 +538,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
         metadata=meta,
         scope="global",
         memory_id=stable_id,
+        tags=tags,
         _write_policy_content=content,
     )
 
@@ -523,6 +551,7 @@ def _handle_shared_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
         "content_preview": surface_content[:120],
         "shared_db": str(_shared_db_path()),
         "kind": kind,
+        "tags": tags,
     }
 
 
@@ -532,9 +561,16 @@ def _handle_shared_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if not query:
         return {"error": "query is required"}
     top_k = int(arguments.get("limit", 5))
+    tag_mode = arguments.get("tag_mode") or "all"
+    if tag_mode not in _TAG_MODES:
+        return {"error": f"tag_mode must be one of: {', '.join(_TAG_MODES)}"}
+    try:
+        tags = _normalize_tags(_shared_tags_argument(arguments.get("tags")))
+    except (TypeError, ValueError) as exc:
+        return {"error": f"invalid tags: {exc}"}
     surface_beam = _create_surface_instance()
     results = []
-    for r in surface_beam.recall(query, top_k=top_k):
+    for r in surface_beam.recall(query, top_k=top_k, tags=tags or None, tag_mode=tag_mode):
         r = dict(r)
         r["shared_surface"] = True
         results.append(r)

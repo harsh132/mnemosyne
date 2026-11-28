@@ -44,6 +44,7 @@ _SYNC_PAYLOAD_FIELDS = (
     "memory_type",
     "veracity",
     "valid_until",
+    "tags",
 )
 
 
@@ -1151,6 +1152,14 @@ class SyncEngine:
                 normalized["metadata_json"] = json.loads(metadata)
             except json.JSONDecodeError:
                 pass
+        # Only non-scope tags are synced state: apply rewrites the scope tag
+        # with the scope column. Rows with none keep their pre-tags
+        # fingerprint, so an upgrade does not re-emit every row.
+        from mnemosyne.core.beam import _content_tags
+
+        content_tags = sorted(_content_tags(normalized.pop("tags", None)))
+        if content_tags:
+            normalized["tags"] = content_tags
         return json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str)
 
     @classmethod
@@ -1585,7 +1594,7 @@ class SyncEngine:
         embedding: Optional[Any] = None,
     ) -> None:
         """Materialize one event without committing the active transaction."""
-        from mnemosyne.core.beam import _normalize_valid_until
+        from mnemosyne.core.beam import _content_tags, _normalize_tags, _normalize_valid_until
 
         if payload is None:  # blind relay: never materialize opaque operations
             return
@@ -1671,6 +1680,18 @@ class SyncEngine:
             exists = self.conn.execute(
                 "SELECT 1 FROM main.working_memory WHERE id = ?", (event.memory_id,)
             ).fetchone() is not None
+        if "tags" in available:
+            incoming_tags = payload.get("tags")
+            if incoming_tags is None and exists:
+                # A payload from a pre-tags client says nothing about tags:
+                # keep the local ones rather than clearing them.
+                incoming_tags = self.conn.execute(
+                    "SELECT tags FROM main.working_memory WHERE id = ?", (event.memory_id,)
+                ).fetchone()[0]
+            # Applied rows are global (above), so the scope tag follows.
+            values["tags"] = json.dumps(
+                _normalize_tags(sorted(_content_tags(incoming_tags)), "global")
+            )
         if exists:
             try:
                 from mnemosyne.core.beam import _wm_vec_delete

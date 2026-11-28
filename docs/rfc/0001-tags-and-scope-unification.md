@@ -1,6 +1,6 @@
 # RFC 0001: Tags and Scope Unification for Recall
 
-**Status:** Draft
+**Status:** Implemented in branch `feat/tags` ("Minimal first PR", plus a `tag_mode="context"` extension: per requested namespace, a memory matches when it has no tag in that namespace or shares a requested tag there; `scope:` is ignored)
 **Author:** achrllrogia45
 **Related issue:** https://github.com/mnemosyne-oss/mnemosyne/issues/205
 **Target version:** TBD

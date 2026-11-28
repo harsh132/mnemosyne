@@ -86,7 +86,8 @@ memory_id = mem.remember(
     valid_until: str = None,           # ISO timestamp when this memory expires
     scope: str = "session",            # "session" or "global"
     extract_entities: bool = False,    # Extract entity mentions as triples
-    extract: bool = False              # Extract structured facts via LLM
+    extract: bool = False,             # Extract structured facts via LLM
+    tags: list = None                  # "namespace:value" tags; scope:<scope> is added
 )
 ```
 
@@ -133,11 +134,16 @@ results = mem.recall(
     temporal_halflife: float = None,      # Hours for decay (default: 168)
     vec_weight: float = None,             # Override vector scoring weight
     fts_weight: float = None,             # Override FTS scoring weight
-    importance_weight: float = None       # Override importance weight
+    importance_weight: float = None,      # Override importance weight
+    scope: str = None,                    # Same as tags=["scope:<scope>"]
+    tags: list = None,                    # Only return memories with matching tags
+    tag_mode: str = "all"                 # "all", "any", or "context"
 )
 ```
 
-Returns a list of dicts with keys: `id`, `content`, `score`, `source`, `timestamp`, `importance`, `scope`, `metadata`.
+Returns a list of dicts with keys: `id`, `content`, `score`, `source`, `timestamp`, `importance`, `scope`, `tags`, `metadata`.
+
+Tag modes (see `docs/rfc/0001-tags-and-scope-unification.md`): `all` needs every tag, `any` needs one. With `context`, the tags describe where you are, for example `["device:poseidon", "project:esp32-p4"]`. A memory matches unless it has tags in one of those namespaces and none of them is requested, so untagged memories always match.
 
 **Examples:**
 
@@ -154,6 +160,10 @@ results = mem.recall("python code",
 
 # Filter by source
 results = mem.recall("meeting notes", source="document")
+
+# Filter by tag
+mem.remember("Flash with idf.py -p COM5", tags=["device:poseidon"])
+results = mem.recall("flash", tags=["device:poseidon", "project:esp32-p4"], tag_mode="context")
 ```
 
 ### `update()`
