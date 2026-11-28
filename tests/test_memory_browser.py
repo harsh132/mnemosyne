@@ -52,3 +52,23 @@ def test_missing_database_stats_does_not_create_a_database_file(tmp_path):
 
     assert "error" in stats
     assert not missing_db.exists()
+
+
+def test_db_path_tags_and_escaping(tmp_path):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from mnemosyne.core.memory import Mnemosyne
+
+    db = tmp_path / "shared.db"
+    mem = Mnemosyne(db_path=db)
+    mem.beam.remember("<script>alert(1)</script> flash tip", source="t", scope="global",
+                      tags=["project:esp32-p4"])
+    mem.beam.remember("plain global fact", source="t", scope="global")
+
+    page = TestClient(memory_browser.create_app(["default"], "default", db_path=str(db))).get("/").text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; flash tip" in page
+    assert "<script>alert(1)" not in page
+    assert '<span class="tag">project:esp32-p4</span>' in page
+    assert "scope:global" not in page
+    assert "<span>global</span>" in page

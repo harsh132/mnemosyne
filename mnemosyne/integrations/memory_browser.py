@@ -8,6 +8,7 @@ Requires: pip install starlette uvicorn
 
 Usage:
     mnemosyne-browser  --port 8081
+    mnemosyne-browser  --db-path ~/.mnemosyne/shared.db   # any Mnemosyne DB file
     # Or
     python -m mnemosyne.integrations.memory_browser --port 8081
 
@@ -15,6 +16,7 @@ Then open http://localhost:8081 in your browser.
 """
 
 import argparse
+import html
 import logging
 import sqlite3
 from contextlib import asynccontextmanager
@@ -22,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from mnemosyne.core.banks import _default_data_dir, _validate_bank_name
+from mnemosyne.core.beam import _parse_tags
 
 logger = logging.getLogger("mnemosyne-browser")
 
@@ -152,6 +155,9 @@ def search_memories(
                     "timestamp": str(row["timestamp"]) if "timestamp" in row.keys() else "",
                     "importance": row["importance"] if "importance" in row.keys() else 0,
                     "tier": table,
+                    # scope:* is visibility metadata; show only where the memory applies.
+                    "tags": [t for t in _parse_tags(row["tags"] if "tags" in row.keys() else None)
+                             if not t.startswith("scope:")],
                 })
 
         conn.close()
@@ -312,22 +318,24 @@ def _build_html(
     # Source options
     sources = set(m.get("source", "") for m in memories)
     source_opts = "".join(
-        f'<option value="{s}" {"selected" if s == source else ""}>{s}</option>'
+        f'<option value="{html.escape(s)}" {"selected" if s == source else ""}>{html.escape(s)}</option>'
         for s in sorted(sources)
     )
 
-    # Results
+    # Results. Memory text can come from other devices or web chat: escape all of it.
+    e = html.escape
     if memories:
         results = "".join(
             f"""<div class="memory-card">
           <div class="memory-meta">
-            <span class="tag">{m.get('tier', 'memory').replace('_', ' ')}</span>
-            <span>source: {m.get('source', 'unknown')}</span>
-            <span>{str(m.get('timestamp', ''))[:19]}</span>
-            <span>importance: {m.get('importance', 0)}</span>
-            <span><a href="/detail/{m.get('id', '')}" style="color:var(--accent);text-decoration:none;">&#8599;</a></span>
+            <span class="tag">{e(m.get('tier', 'memory').replace('_', ' '))}</span>
+            {''.join(f'<span class="tag">{e(t)}</span>' for t in m.get('tags') or []) or '<span>global</span>'}
+            <span>source: {e(str(m.get('source', 'unknown')))}</span>
+            <span>{e(str(m.get('timestamp', ''))[:19])}</span>
+            <span>importance: {e(str(m.get('importance', 0)))}</span>
+            <span><a href="/detail/{e(str(m.get('id', '')))}" style="color:var(--accent);text-decoration:none;">&#8599;</a></span>
           </div>
-          <div class="memory-content">{str(m.get('content', ''))[:500]}</div>
+          <div class="memory-content">{e(str(m.get('content', ''))[:500])}</div>
         </div>"""
             for m in memories
         )
@@ -335,7 +343,7 @@ def _build_html(
         results = '<div class="empty">No memories found.</div>'
 
     return PAGE_HTML.format(
-        query=query,
+        query=html.escape(query),
         source_options=source_opts,
         sel_working='selected' if tier == 'working' else '',
         sel_episodic='selected' if tier == 'episodic' else '',
@@ -355,15 +363,18 @@ async def lifespan(app):
     logger.info("Mnemosyne Browser shutting down")
 
 
-def create_app(banks: List[str], default_bank: str):
-    """Create the FastAPI application."""
+def create_app(banks: List[str], default_bank: str, db_path: Optional[str] = None):
+    """Create the FastAPI application. ``db_path`` serves that one DB file instead of the banks."""
     try:
         from fastapi import FastAPI, Request
         from fastapi.responses import HTMLResponse, JSONResponse
     except ImportError:
-        raise RuntimeError("Memory browser requires fastapi and uvicorn. Install: pip install fastapi uvicorn")
+        raise RuntimeError("Memory browser requires fastapi and uvicorn. Install: pip install 'mnemosyne-memory[browser]'")
 
     app = FastAPI(title="Mnemosyne Browser", lifespan=lifespan)
+
+    def _resolve(bank: str) -> str:
+        return db_path or _resolve_db_path(bank)
 
     @app.get("/", response_class=HTMLResponse)
     async def index(
@@ -375,16 +386,16 @@ def create_app(banks: List[str], default_bank: str):
         bank: str = default_bank,
         page: int = 1,
     ):
-        db_path = _resolve_db_path(bank)
+        path = _resolve(bank)
         limit = 50
         offset = (page - 1) * limit
-        memories = search_memories(db_path, query=q, limit=limit, offset=offset, source=src, tier=tier, sort=sort)
+        memories = search_memories(path, query=q, limit=limit, offset=offset, source=src, tier=tier, sort=sort)
         return _build_html(memories, query=q, source=src, tier=tier, sort=sort)
 
     @app.get("/api/stats")
     async def api_stats(bank: str = default_bank):
-        db_path = _resolve_db_path(bank)
-        stats = get_memory_stats(db_path)
+        path = _resolve(bank)
+        stats = get_memory_stats(path)
         return JSONResponse(stats)
 
     @app.get("/api/search")
@@ -397,25 +408,26 @@ def create_app(banks: List[str], default_bank: str):
         limit: int = 50,
         offset: int = 0,
     ):
-        db_path = _resolve_db_path(bank)
-        results = search_memories(db_path, query=q, limit=limit, offset=offset, source=src, tier=tier, sort=sort)
+        path = _resolve(bank)
+        results = search_memories(path, query=q, limit=limit, offset=offset, source=src, tier=tier, sort=sort)
         return JSONResponse({"results": results, "count": len(results)})
 
     @app.get("/detail/{memory_id}", response_class=HTMLResponse)
     async def detail(memory_id: str, bank: str = default_bank):
-        db_path = _resolve_db_path(bank)
-        mem = get_memory_detail(db_path, memory_id)
+        path = _resolve(bank)
+        mem = get_memory_detail(path, memory_id)
         if not mem:
             return HTMLResponse("<h1>Memory not found</h1><a href='/'>Back</a>", status_code=404)
 
         fields = "".join(
-            f'<div class="field"><div class="field-label">{k}</div><div class="field-value">{v}</div></div>'
+            f'<div class="field"><div class="field-label">{html.escape(str(k))}</div>'
+            f'<div class="field-value">{html.escape(str(v))}</div></div>'
             for k, v in mem.items()
             if k not in ("embedding", "vector")
         )
         html = f"""<!DOCTYPE html><html><head><title>Memory Detail</title><link rel="stylesheet" href="/"></head><body>
         <div class="header"><h1><a href="/" style="text-decoration:none;color:inherit;">Mnemosyne <span>Detail</span></a></h1></div>
-        <div class="container"><a href="/" class="back">&larr; Back</a><div class="detail"><h2>Memory {memory_id}</h2>{fields}</div></div></body></html>"""
+        <div class="container"><a href="/" class="back">&larr; Back</a><div class="detail"><h2>Memory {html.escape(memory_id)}</h2>{fields}</div></div></body></html>"""
         return HTMLResponse(html)
 
     return app
@@ -427,6 +439,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument("--bank", default="default", help="Default memory bank")
     parser.add_argument("--banks", nargs="*", default=["default"], help="Available memory banks")
+    parser.add_argument("--db-path", help="Serve this DB file instead of the banks (e.g. ~/.mnemosyne/shared.db)")
     parser.add_argument("--verbose", "-v", action="store_true")
 
     args = parser.parse_args()
@@ -438,10 +451,15 @@ def main():
     try:
         import uvicorn
     except ImportError:
-        print("Memory browser requires uvicorn. Install: pip install uvicorn")
+        print("Memory browser requires uvicorn. Install: pip install 'mnemosyne-memory[browser]'")
         return
 
-    app = create_app(banks=args.banks, default_bank=args.bank)
+    db_path = None
+    if args.db_path:
+        db_path = str(Path(args.db_path).expanduser())
+        if not Path(db_path).is_file():
+            raise SystemExit(f"Database not found: {db_path}")
+    app = create_app(banks=args.banks, default_bank=args.bank, db_path=db_path)
     logger.info("Memory browser starting on http://%s:%d", args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info" if args.verbose else "warning")
 
