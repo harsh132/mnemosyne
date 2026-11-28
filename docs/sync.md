@@ -241,6 +241,16 @@ Example output:
   Pending:     12 local events to push
 ```
 
+### `mnemosyne sync-repoint`
+
+A database is pinned to its first push relay. To move it to a new relay, stop every `mnemosyne sync` process for the database, then run:
+
+```
+mnemosyne sync-repoint --db-path <path> --remote https://new-relay.example
+```
+
+Without `--yes`, the command only prints what it would change. With `--yes`, it backs up the database (`<path>.before-repoint-<time>.bak`), then removes the old relay's pin, pull cursor, last-sync time and outbox acknowledgements, and pins the new relay. Memories and events are not changed. On the next sync, the device pushes all its own events to the new relay and pulls the new relay's history from the start; duplicates are skipped on both sides. Events that other devices pushed only to the old relay reach the new relay when those devices repoint too. The command refuses if outbox acknowledgements belong to more than one relay.
+
 ### `mnemosyne sync-generate-key`
 
 ```

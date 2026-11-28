@@ -132,6 +132,7 @@ Import is idempotent: annotation collisions are skipped rather than aborting the
 | `sync` | `sync --db-path <path> --remote <url> [--mode push\|pull\|bidirectional]` |
 | `sync-serve`, `sync-server` | `sync-serve --db-path <path> [--port 8765] [--host 127.0.0.1] [--api-key\|--api-key-file] [--jwt-secret\|--jwt-secret-file] [--tls-cert --tls-key]` |
 | `sync-status` | `sync-status --db-path <path> [--remote <url>] [--json]` |
+| `sync-repoint` | `sync-repoint --db-path <path> --remote <url> [--yes]` |
 | `sync-generate-key` | Prints a fresh encryption key |
 
 Both `--remote` and `--db-path` are **required** on `sync`. The subcommands are hyphenated top-level commands, not `sync <subcommand>`; `mnemosyne sync serve` is not a command.

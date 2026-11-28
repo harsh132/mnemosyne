@@ -1241,6 +1241,47 @@ def cmd_sync_status(args):
                     print(f"    - {err}")
 
 
+def cmd_sync_repoint(args):
+    """Move a shared-surface DB's push pin to a new relay."""
+    import argparse
+    import sqlite3
+    from datetime import datetime
+
+    parser = argparse.ArgumentParser(
+        prog="mnemosyne sync-repoint",
+        description=(
+            "Move this DB from its pinned push relay to a new relay. Stop every "
+            "'mnemosyne sync' process for this DB first. Without --yes, only shows the change."
+        ),
+    )
+    parser.add_argument("--db-path", required=True, help="Explicit shared-surface SQLite DB path")
+    parser.add_argument("--remote", required=True, help="New sync relay URL")
+    parser.add_argument("--yes", action="store_true", help="Apply the change (makes a backup first)")
+    parsed = parser.parse_args(args)
+
+    from mnemosyne.core.memory import Mnemosyne
+    from mnemosyne.core.sync import SyncEngine
+
+    mem = Mnemosyne(db_path=parsed.db_path)
+    engine = SyncEngine(mem, surface_only=True, claim_surface_rows=False)
+    preview = engine.repoint_push_remote(parsed.remote)
+    if preview["status"] == "unchanged" or not parsed.yes:
+        if preview["status"] == "preview":
+            preview["required_flags"] = ["--yes"]
+        print(json.dumps(preview, sort_keys=True))
+        return
+
+    backup_path = f"{parsed.db_path}.before-repoint-{datetime.now():%Y%m%d-%H%M%S}.bak"
+    backup = sqlite3.connect(backup_path)
+    try:
+        engine.conn.backup(backup)
+    finally:
+        backup.close()
+    result = engine.repoint_push_remote(parsed.remote, apply=True)
+    result["backup"] = backup_path
+    print(json.dumps(result, sort_keys=True))
+
+
 def cmd_sync_generate_key(args):
     """Generate a random encryption key for sync."""
     from mnemosyne.core.sync import SyncEncryption as _Enc
@@ -2268,6 +2309,7 @@ COMMANDS = {
     "sync-serve": cmd_sync_serve,
     "sync-server": cmd_sync_serve,
     "sync-status": cmd_sync_status,
+    "sync-repoint": cmd_sync_repoint,
     "sync-generate-key": cmd_sync_generate_key,
     "migrate": cmd_migrate,
     "hygiene": cmd_hygiene,
@@ -2330,6 +2372,8 @@ def run_cli():
         print("                                      Start sync server")
         print("  sync-status --db-path <path> [--remote <url>] [--json]")
         print("                                      Show sync status")
+        print("  sync-repoint --db-path <path> --remote <url> [--yes]")
+        print("                                      Move the DB's push pin to a new relay")
         print("  sync-generate-key                    Generate encryption key")
         print("  migrate [--bank <name>]                Add 3.11.1 schema tables to an existing bank")
         print("  hygiene audit|clean                  Noise audit and safe cleanup")

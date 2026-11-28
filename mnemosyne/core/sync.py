@@ -2151,6 +2151,66 @@ class SyncEngine:
             )
         return result
 
+    def repoint_push_remote(self, new_remote_url: str, *, apply: bool = False) -> Dict[str, Any]:
+        """Move this database's push pin from its current relay to ``new_remote_url``.
+
+        Removes the old relay's pin, pull cursor, last-sync time and outbox
+        acknowledgements. Memories and events are not changed. On the next sync
+        this device pushes all of its own events to the new relay (the relay
+        skips duplicates) and pulls the new relay's history from the start.
+        Events that other devices pushed only to the old relay reach the new
+        relay only when those devices repoint too.
+
+        Without ``apply`` the method only reports what it would change.
+        Stop every sync process for this database before applying.
+        """
+        new_remote_url = new_remote_url.rstrip("/")
+        self._validate_sync_remote_url(new_remote_url)
+        old_remote = self._meta_get("configured_push_remote")
+        ack_counts = dict(
+            self.conn.execute(
+                "SELECT remote_url, COUNT(*) FROM sync_outbox_ack GROUP BY remote_url"
+            ).fetchall()
+        )
+        if old_remote is None and len(ack_counts) == 1:
+            old_remote = next(iter(ack_counts))
+        foreign = sorted(set(ack_counts) - {old_remote})
+        if foreign:
+            raise ValueError(
+                "outbox acknowledgements belong to more than one relay: "
+                + ", ".join(foreign)
+            )
+        meta_keys = (
+            [f"last_pull_cursor_{old_remote}", f"last_sync_at_{old_remote}"]
+            if old_remote
+            else []
+        )
+        result: Dict[str, Any] = {
+            "old_remote": old_remote,
+            "new_remote": new_remote_url,
+            "acknowledgements_removed": ack_counts.get(old_remote, 0),
+            "status": "preview",
+        }
+        if old_remote == new_remote_url:
+            result.update(acknowledgements_removed=0, status="unchanged")
+            return result
+        if not apply:
+            return result
+        with self.conn:
+            if old_remote:
+                self.conn.execute(
+                    "DELETE FROM sync_outbox_ack WHERE remote_url = ?", (old_remote,)
+                )
+                self.conn.executemany(
+                    "DELETE FROM sync_meta WHERE key = ?", [(key,) for key in meta_keys]
+                )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('configured_push_remote', ?)",
+                (new_remote_url,),
+            )
+        result["status"] = "repointed"
+        return result
+
     def get_status(
         self,
         remote_url: Optional[str] = None,
